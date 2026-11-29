@@ -138,9 +138,9 @@ class PracticeRepoTests(unittest.TestCase):
         after = run_eval.description_hashes(self.skills)
         self.assertEqual([k for k in before if before[k] != after[k]], ["beta"])
 
-    def test_repository_descriptions_hash_all_twelve_skills(self):
+    def test_repository_descriptions_include_work_batch(self):
         hashes = run_eval.description_hashes()
-        self.assertEqual(sorted(hashes), TWELVE)
+        self.assertEqual(sorted(hashes), sorted([*TWELVE, "work-batch"]))
         self.assertTrue(all(v.startswith("sha256:") for v in hashes.values()))
 
     def test_read_description_variants(self):

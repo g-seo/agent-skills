@@ -23,7 +23,7 @@
 - `CLAUDE.md` imports this file; edit rules here only.
 
 ## Single and Parallel Execution
-- One issue = one worktree = one session in one terminal. Parallelism means more terminals (Codex CLI, Claude Code, or both), each running a different issue; skills never spawn subagents or worker processes for other issues.
+- One issue = one worktree = one implementation session. Manual parallelism means more terminals (Codex CLI, Claude Code, or both), each running a different issue. An explicitly invoked `$work-batch` coordinates separate Paseo sessions and gives each issue one Sol writer in its registered worktree. Its independent reviewer uses a detached checkout. Other skills do not spawn agents or worker processes for other issues.
 - Keep each skill light: `$order-issues` only reports dependency order, `$work-issue` only chains the unit skills for one issue, and unit skills stay usable on their own.
 - Issue-scoped skills resolve their location with `taskctl.py workspace get` instead of the current checkout or branch.
 - Run Git with the target worktree as the working directory and no options before the subcommand (no `git -C`). Call `taskctl.py` by its resolved real path. Codex allowlist rules in `templates/codex/agent-workflow.rules` match exact command prefixes.

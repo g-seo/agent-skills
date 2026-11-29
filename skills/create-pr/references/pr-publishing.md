@@ -30,3 +30,7 @@ gh pr view --repo upstream/project <PR_NUMBER> --json url,isDraft,state,baseRefN
 ```
 
 PR body: `Summary`, `Behavior`, `Validation`, `Risks/Compatibility`, exact template headings, and `Closes #...` or `Refs #...`. Put each issue reference on its own line outside code blocks; for cross-repo use `owner/repo#123`. Never claim validation for a changed SHA if it ran against an earlier revision; disclose unknown/not run. Never treat user instruction to create PR as permission to merge. Repository-specific contribution policies override default formatting.
+
+## Pinned stacked publication
+
+Fetch and verify the lower PR's current head in the repository that will receive the child. Compare both the repository identity and branch name, then compare the branch tip with the expected parent SHA. For a pinned batch publication, use that branch and SHA (the live target branch and tip for a bottom layer) in `pr-evidence --base-branch <branch> --base-sha <sha>`. Check the returned feature branch and HEAD against the verified pair and inspect the diff from the pinned base. A stale or retargeted base requires fresh whole-plan evidence. Use the verified parent name explicitly in `gh pr create --base <parent-branch>`. Verify the resulting GitHub base repository, branch and SHA and the head repository, branch and SHA before reporting success. If they moved during publication, retain the PR and return the affected layer for reconciliation.

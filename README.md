@@ -2,7 +2,7 @@
 
 신규 프로젝트 설계, 기존 프로젝트 유지보수, 오픈소스 기여를 위한 에이전트 스킬 모음이다. Codex CLI와 Claude Code에서 같은 `skills/` 원본을 같은 흐름으로 사용한다.
 
-핵심 원칙: **세션 하나가 Issue 하나를 처리한다.** 병렬 작업은 터미널을 더 여는 것이다.
+구현 세션 하나가 Issue 하나를 처리한다. 수동으로는 터미널마다 Issue를 하나씩 맡고, Paseo 배치에서는 Neon이 Issue별 Sol 세션을 조율한다.
 
 ## 설치
 
@@ -20,7 +20,7 @@ done
 ```
 
 - 요구 사항: Git, Python 3.10 이상, GitHub CLI(`gh auth login`). `$explain-diff`는 Notion MCP가 필요하다. Linux, macOS, WSL에서 동작한다.
-- 호출: Codex는 `$skill-name`, Claude Code는 `/skill-name`. 아래 예시는 Codex 표기다. `$work-issue`와 `$explain-diff`는 직접 호출할 때만 실행된다.
+- 호출: Codex는 `$skill-name`, Claude Code는 `/skill-name`. 아래 예시는 Codex 표기다. `$work-batch`, `$work-issue`, `$explain-diff`는 직접 호출할 때만 실행된다.
 - Codex는 작업할 저장소의 루트에서 실행하고, commit과 worktree 생성 및 `$create-pr`의 `git push -u` 승인 요청을 위한 규칙 파일을 한 번 설치한다. Push와 PR 게시는 `$create-pr`에 대한 명시적 요청이 필요하다.
 
 ```bash
@@ -35,6 +35,7 @@ sed "s|@AGENT_SKILLS@|$PWD|g" templates/codex/agent-workflow.rules > ~/.codex/ru
 | `$plan-change` | 기존 코드를 조사하고 해결 방향을 합의해 GitHub Issue를 만든다. |
 | `$order-issues` | 열린 Issue의 의존성을 분석해 작업 순서를 알려 준다. 작업은 하지 않는다. |
 | `$work-issue` | Issue 하나를 계획 → 구현 → PR까지 진행한다. |
+| `$work-batch` | Paseo의 Neon이 목표를 조사하고, Sol 구현과 Opus 리뷰를 거쳐 승인된 PR의 병합까지 조율한다. |
 | `$plan-tasks` | 승인된 Issue나 계획 하나를 순차 Task로 나눈다. |
 | `$execute-tasks` | Task를 하나씩 구현, 검증, commit한다. |
 | `$create-pr` | 검증된 브랜치를 push하고 PR을 만든다. |
@@ -76,7 +77,18 @@ sed "s|@AGENT_SKILLS@|$PWD|g" templates/codex/agent-workflow.rules > ~/.codex/ru
 - `$work-issue`는 계획 승인과 PR 승인을 같은 세션에서 묻는다. 언제든 끼어들어 방향을 바꿀 수 있다.
 - 단위 스킬을 직접 써도 된다: `$plan-tasks <Issue URL>` → `$execute-tasks <plan 경로>` → `$create-pr`.
 
-### 병렬 실행
+### Paseo 배치
+
+Paseo의 Neon 대화에서 시작한다. 같은 Paseo 데몬에 Codex Sol과 Claude Opus 5.5가 있어야 한다.
+
+```text
+$work-batch 목록에서 선택한 필터가 새로고침 후에도 유지되게 해줘. 제품 결정은 구현 전에 모아서 물어봐.
+$work-batch resume <batch-id>
+```
+
+Neon이 완료 조건과 검증을 Issue에 기록하고 독립 Issue를 별도 Sol 세션에 배정한다. 선행 변경이 필요한 Issue는 하위 PR 위에 쌓는다. 초반에 승인한 대상과 외부 작업 권한으로 이어서 진행한다. [실행과 재개 절차](skills/work-batch/references/execution.md)
+
+### 수동 병렬 실행
 
 ```text
 (터미널 1, claude) /work-issue 3
@@ -148,7 +160,7 @@ python3 evals/skill-selection/score.py evals/skill-selection/results/<name>.json
 
 ## 규칙
 
-- Issue 생성, push, PR 생성, 댓글, merge에는 각각 사용자 승인이 필요하다. 스킬은 merge하지 않는다.
+- Issue 생성·닫기, push, PR 생성, 댓글, merge에는 사용자 승인이 필요하다. `$work-batch`는 승인된 배치 범위에서 병합까지 진행할 수 있다.
 - 계획 스킬은 코드를 구현하지 않는다.
 - 사용자의 작업을 자동으로 reset, clean, stash하지 않는다.
 - 스킬이 사용자에게 하는 설명, 질문, 승인 요청, 보고는 한국어로, GitHub에 게시하는 제목과 본문은 영어로 쓴다.
