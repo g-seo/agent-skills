@@ -310,32 +310,47 @@ def verification_status(state, head):
     return "current" if receipt.get("commit_sha") == head else "stale"
 
 
+def pinned_commit(root, sha):
+    if not re.fullmatch(r"[0-9a-f]{40}|[0-9a-f]{64}", sha) or git(
+        "rev-parse", "--verify", f"{sha}^{{commit}}", cwd=root, check=False
+    ) != sha:
+        raise WorkflowError("Expected a full, locally available commit SHA")
+    return sha
+
+
+def check_base(root, branch, head, base_branch, base_sha):
+    if branch == base_branch:
+        raise WorkflowError("Issue execution must be initialized on a feature branch, not the base branch")
+    if subprocess.run(
+        ["git", "merge-base", "--is-ancestor", base_sha, head], cwd=root,
+        stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+    ).returncode:
+        raise WorkflowError("Feature branch HEAD must descend from the recorded base branch")
+
+
 def initialize(args, plan, root, state_path, branch, head, state):
     if not branch:
         raise WorkflowError("Detached HEAD not supported; select an execution branch first")
-    if plan["issue_source"] and not args.base_branch:
+    if (plan["issue_source"] or args.base_sha) and not args.base_branch:
         raise WorkflowError("GitHub issue execution requires `--base-branch` and a feature branch")
     if not head:
         raise WorkflowError("Repository has no commits. Create the reviewed planning baseline commit first")
     base_sha = None
     if args.base_branch:
-        if branch == args.base_branch:
-            raise WorkflowError("Issue execution must be initialized on a feature branch, not the base branch")
-        base_sha = git("show-ref", "--hash", "--verify", f"refs/heads/{args.base_branch}",
-                       cwd=root, check=False)
+        base_sha = (pinned_commit(root, args.base_sha) if args.base_sha else
+                    git("show-ref", "--hash", "--verify", f"refs/heads/{args.base_branch}",
+                        cwd=root, check=False))
         if not base_sha:
             raise WorkflowError(f"Base branch does not resolve locally: {args.base_branch}")
-        if subprocess.run(
-            ["git", "merge-base", "--is-ancestor", base_sha, head], cwd=root,
-            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
-        ).returncode:
-            raise WorkflowError("Feature branch HEAD must descend from the recorded base branch")
+        check_base(root, branch, head, args.base_branch, base_sha)
     assert_clean(root)
     storage = plan_storage_mode(plan["path"], root, state_path.parent)
     if state is not None:
         assert_current(plan, state, root, branch, require_branch=True)
         if state.get("base_branch") != args.base_branch:
             raise WorkflowError("Existing ledger records a different base branch")
+        if args.base_sha and state.get("base_sha") != base_sha:
+            raise WorkflowError("Existing ledger records a different base SHA; reverify the plan")
         return {"initialized": False, "branch": branch, "base_branch": args.base_branch,
                 "baseline_sha": state.get("baseline_sha"), "state_path": str(state_path)}
     state = create_state(plan, root, branch, args.base_branch, base_sha, head, storage)
@@ -452,6 +467,11 @@ def workspace_get(args, main_root, common, registry, current):
                 raise WorkflowError(
                     f"Registered worktree for #{issue} is missing or not on {entry['branch']}; reconcile manually"
                 )
+            if args.base_sha and (
+                entry["base"] != args.base or entry.get("start_sha") != args.base_sha
+                or (args.branch and entry["branch"] != args.branch)
+            ):
+                raise WorkflowError(f"Registered workspace for #{issue} has a different start; reconcile manually")
             return entry
         base = args.base or default_base(main_root)
         branch = args.branch or f"fix/issue-{issue}"
@@ -460,8 +480,8 @@ def workspace_get(args, main_root, common, registry, current):
             raise WorkflowError(f"Unregistered path already exists: {path}")
         if branch_exists(main_root, branch):
             raise WorkflowError(f"Unregistered branch already exists: {branch}; verify ownership manually")
-        start = base
-        if git("remote", cwd=main_root).split().count("origin"):
+        start = pinned_commit(main_root, args.base_sha) if args.base_sha else base
+        if not args.base_sha and git("remote", cwd=main_root).split().count("origin"):
             git("fetch", "origin", base, cwd=main_root)
             start = f"origin/{base}"
         ensure_excluded(common)
@@ -475,6 +495,8 @@ def workspace_get(args, main_root, common, registry, current):
             "stages": [],
             "created_at": now(),
         }
+        if args.base_sha:
+            entry["start_sha"] = start
         atomic_json(registry / f"{issue}.json", entry)
         return entry
 
@@ -542,6 +564,8 @@ def workspace_lease(args, registry):
 def workspace_act(args):
     main_root, common, registry, current = workspace_context()
     if args.workspace_command == "get":
+        if args.base_sha and not args.base:
+            raise WorkflowError("workspace get --base-sha requires --base")
         return workspace_get(args, main_root, common, registry, current)
     if args.workspace_command == "list":
         return workspace_list(registry)
@@ -856,6 +880,12 @@ def act(args):
             raise WorkflowError("Whole-plan verification requires every task to be completed")
         assert_clean(root)
         receipt = validate_receipt(args.evidence, head)
+        if args.base_sha:
+            base_sha = pinned_commit(root, args.base_sha)
+            check_base(root, branch, head, args.base_branch, base_sha)
+            if receipt.get("base_sha") != base_sha:
+                raise WorkflowError("Whole-plan evidence must identify the verified base SHA")
+            state.update(base_branch=args.base_branch, base_sha=base_sha)
         receipt["verified_at"] = now()
         state["whole_plan_verification"] = receipt
         atomic_json(state_path, state)
@@ -867,6 +897,11 @@ def act(args):
             raise WorkflowError("PR evidence requires current whole-plan verification at HEAD")
         if not state.get("base_branch") or not state.get("base_sha"):
             raise WorkflowError("Legacy ledger lacks base-branch evidence; reconcile and reinitialize manually")
+        if args.base_sha:
+            if (state["base_branch"] != args.base_branch or state["base_sha"] != args.base_sha
+                    or state["whole_plan_verification"].get("base_sha") != args.base_sha):
+                raise WorkflowError("PR evidence does not cover the requested base branch and SHA")
+            check_base(root, branch, head, args.base_branch, pinned_commit(root, args.base_sha))
         assert_clean(root)
         return {
             "ready_for_pr": True,
@@ -946,6 +981,7 @@ def cli():
     get_parser = workspace_commands.add_parser("get")
     get_parser.add_argument("--issue", type=int)
     get_parser.add_argument("--base")
+    get_parser.add_argument("--base-sha", help="Start at this verified local commit without fetching")
     get_parser.add_argument("--branch")
     workspace_commands.add_parser("list")
     remove_parser = workspace_commands.add_parser("remove")
@@ -979,8 +1015,9 @@ def cli():
     ):
         command_parser = subparsers.add_parser(name)
         command_parser.add_argument("--plan", required=True)
-        if name == "init":
+        if name in ("init", "verify-plan", "pr-evidence"):
             command_parser.add_argument("--base-branch")
+            command_parser.add_argument("--base-sha")
         if name in ("start", "complete", "block", "resume"):
             command_parser.add_argument("--task", required=True)
         if name in ("complete", "verify-plan"):
@@ -990,6 +1027,8 @@ def cli():
         if name == "sync-plan":
             command_parser.add_argument("--approved", action="store_true")
     args = parser.parse_args()
+    if args.command in ("verify-plan", "pr-evidence") and bool(args.base_sha) != bool(args.base_branch):
+        parser.error("--base-branch and --base-sha must be supplied together")
     try:
         result = act(args)
     except WorkflowError as exc:

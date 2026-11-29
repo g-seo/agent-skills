@@ -14,6 +14,11 @@ prefix_rule(
     decision = "allow",
 )
 
+prefix_rule(
+    pattern = ["python3", "@AGENT_SKILLS@/skills/work-batch/scripts/batchctl.py"],
+    decision = "allow",
+)
+
 # The create-pr skill requires explicit publication authorization before this push.
 prefix_rule(
     pattern = ["git", "push", "-u"],
