@@ -1,0 +1,1374 @@
+#!/usr/bin/env python3
+"""Deterministic runner for one approved goal contract.
+
+A model writes the contract, the plans, the code and the reviews. This script owns
+everything else: state, waiting, worktrees, GitHub writes, gates and merges. Every
+remote write looks for its own earlier result first, so a restart repeats nothing.
+Stdlib only, Python 3.10+. Requires git, gh and paseo.
+"""
+import argparse
+from contextlib import contextmanager
+from datetime import datetime, timezone
+import fcntl
+from graphlib import CycleError, TopologicalSorter
+import hashlib
+import importlib.util
+import json
+import os
+from pathlib import Path
+import re
+import shutil
+import subprocess
+import sys
+import tempfile
+import time
+
+
+HERE = Path(__file__).resolve()
+BRIEFS = HERE.parents[1] / "references" / "briefs"
+TASKCTL = HERE.parents[2] / "execute-tasks" / "scripts" / "taskctl.py"
+spec = importlib.util.spec_from_file_location("taskctl", TASKCTL)
+taskctl = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(taskctl)
+
+POLL_SECONDS = 15
+MAX_PARALLEL = 3
+REPAIRS_BEFORE_REPLAN = 2
+MAX_NUDGES = 2
+MAX_SYNCS = 5
+TURN_ALERT_SECONDS = 5400
+NO_CHECKS_GRACE = 90
+ROLES = {"plan": "planner", "impl": "worker", "review": "reviewer", "rereview": "re-reviewer"}
+CRITICAL = {"data_loss", "security", "privacy_legal", "cost", "compatibility", "contract_change"}
+ACTIVE = {"setup", "plan", "implement", "publish", "ci", "review", "merge", "verify"}
+TERMINAL = {"merged", "stopped"}
+CI_FAIL = {"FAILURE", "ERROR"}
+CI_INFRA = {"CANCELLED", "TIMED_OUT", "STARTUP_FAILURE", "ACTION_REQUIRED", "STALE"}
+CI_OK = {"SUCCESS", "NEUTRAL", "SKIPPED"}
+PERMISSIONS = {"issues", "push", "pr", "merge", "deploy"}
+CALLER_ENV = ("PASEO_AGENT_ID", "PASEO_WORKSPACE_ID", "PASEO_AGENT_CWD")
+DEFAULT_POLICY = {"merge_deploys": "unknown", "evidence": "", "required_checks": [], "merge_method": "merge",
+                  "known_apps": ["github-actions"], "known_statuses": [], "settle_seconds": 90}
+
+
+class GoalError(Exception):
+    """A contract, state or identity problem that needs a person."""
+
+
+class Transient(Exception):
+    """An external command failed; the next tick tries again."""
+
+
+# ---------------------------------------------------------------- helpers
+
+def now():
+    return datetime.now(timezone.utc).isoformat(timespec="seconds")
+
+
+def canonical(value):
+    return json.dumps(value, sort_keys=True, ensure_ascii=False, separators=(",", ":"))
+
+
+def digest(value):
+    return "sha256:" + hashlib.sha256(canonical(value).encode("utf-8")).hexdigest()
+
+
+def write_json(path, value):
+    path.parent.mkdir(parents=True, exist_ok=True)
+    handle, temporary = tempfile.mkstemp(dir=path.parent, prefix=f".{path.name}.")
+    with os.fdopen(handle, "w", encoding="utf-8") as stream:
+        json.dump(value, stream, indent=1, ensure_ascii=False)
+    os.replace(temporary, path)
+
+
+def read_json(path):
+    return json.loads(Path(path).read_text(encoding="utf-8"))
+
+
+def clip(text, limit):
+    text = " ".join(str(text).split())
+    return text if len(text) <= limit else text[:limit - 1] + "…"
+
+
+def run(args, cwd=None, stdin=None, env=None, check=True):
+    result = subprocess.run([str(item) for item in args], cwd=cwd, input=stdin, text=True,
+                            capture_output=True, env=env)
+    if check and result.returncode:
+        raise Transient(f"{' '.join(map(str, args[:4]))}: {clip(result.stderr or result.stdout, 400)}")
+    return result
+
+
+def out(args, **kwargs):
+    return run(args, **kwargs).stdout.strip()
+
+
+def parse_json(text, source):
+    starts = [index for index in (text.find("{"), text.find("[")) if index >= 0]
+    if not starts:
+        raise Transient(f"{source}: no JSON in output")
+    try:
+        return json.JSONDecoder().raw_decode(text[min(starts):])[0]
+    except ValueError as exc:
+        raise Transient(f"{source}: invalid JSON: {exc}")
+
+
+def last_object(text, required):
+    """The last JSON object in a reply that has every required key."""
+    decoder, found, index = json.JSONDecoder(), None, text.find("{")
+    while index >= 0:
+        try:
+            value, length = decoder.raw_decode(text[index:])
+        except ValueError:
+            index = text.find("{", index + 1)
+            continue
+        if isinstance(value, dict) and required <= set(value):
+            found = value
+        index = text.find("{", index + length)
+    return found
+
+
+@contextmanager
+def lock(path, probe=False):
+    """The runner's exclusive lock. A probe only tests it and never excludes another probe."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with open(path, "a+", encoding="utf-8") as handle:
+        for attempt in range(1 if probe else 10):
+            try:
+                fcntl.flock(handle, (fcntl.LOCK_SH if probe else fcntl.LOCK_EX) | fcntl.LOCK_NB)
+                break
+            except OSError:
+                if not probe:
+                    time.sleep(0.2)
+        else:
+            raise GoalError("another runner holds this goal")
+        yield
+
+
+# ---------------------------------------------------------------- contract
+
+def need(condition, message):
+    if not condition:
+        raise GoalError(message)
+
+
+def text_list(value):
+    return isinstance(value, list) and all(isinstance(item, str) and item.strip() for item in value)
+
+
+def validate_contract(contract):
+    need(isinstance(contract, dict), "contract must be an object")
+    allowed = {"goal", "title", "outcome", "repo", "base", "decisions", "evidence", "open_questions",
+               "permissions", "issues", "policy"}
+    need(set(contract) <= allowed, f"unknown contract fields: {sorted(set(contract) - allowed)}")
+    need(re.fullmatch(r"[a-z0-9][a-z0-9-]{2,60}", str(contract.get("goal", ""))), "goal: lowercase kebab-case id")
+    need(re.fullmatch(r"[\w.-]+/[\w.-]+", str(contract.get("repo", ""))), "repo: owner/name")
+    for field in ("title", "outcome", "base"):
+        need(isinstance(contract.get(field), str) and contract[field].strip(), f"{field}: required text")
+    need(contract.get("open_questions") == [], "open_questions must be [] before approval")
+    need(text_list(contract.get("evidence")), "evidence: list of text")
+    for item in contract.get("decisions") or []:
+        need(isinstance(item, dict) and all(str(item.get(key, "")).strip() for key in
+                                            ("id", "question", "answer", "source")),
+             "each decision needs id, question, answer and source")
+    grants = contract.get("permissions")
+    need(isinstance(grants, dict) and set(grants) == PERMISSIONS
+         and all(isinstance(value, bool) for value in grants.values()),
+         f"permissions: booleans for {sorted(PERMISSIONS)}")
+    need(not grants["deploy"], "permissions.deploy must be false; deployment is approved after the report")
+    need(grants["issues"] and grants["push"] and grants["pr"], "permissions issues, push and pr are required")
+    issues = contract.get("issues")
+    need(isinstance(issues, list) and issues, "issues: at least one")
+    keys = [item.get("key") for item in issues if isinstance(item, dict)]
+    need(len(keys) == len(issues) == len(set(keys))
+         and all(re.fullmatch(r"[A-Z][A-Z0-9]{0,7}", str(key)) for key in keys), "issue keys: unique, like A or B2")
+    for item in issues:
+        key = item["key"]
+        extra = set(item) - {"key", "title", "summary", "number", "acceptance", "out_of_scope", "depends_on", "touches"}
+        need(not extra, f"{key}: unknown fields {sorted(extra)}")
+        for field in ("title", "summary"):
+            need(isinstance(item.get(field), str) and item[field].strip(), f"{key}.{field}: required text")
+        need(item.get("number") is None or (isinstance(item["number"], int) and item["number"] > 0),
+             f"{key}.number: existing issue number or null")
+        need(text_list(item.get("touches")) and item["touches"], f"{key}.touches: path patterns are required")
+        need(isinstance(item.get("out_of_scope", []), list), f"{key}.out_of_scope: list")
+        need(isinstance(item.get("depends_on", []), list) and set(item.get("depends_on", [])) <= set(keys) - {key},
+             f"{key}.depends_on: other issue keys")
+        criteria = item.get("acceptance")
+        need(isinstance(criteria, list) and criteria, f"{key}.acceptance: at least one")
+        ids = []
+        for entry in criteria:
+            need(isinstance(entry, dict) and set(entry) == {"id", "given", "when", "then", "check"}
+                 and all(isinstance(value, str) and value.strip() for value in entry.values()),
+                 f"{key}.acceptance: id, given, when, then, check")
+            ids.append(entry["id"])
+        need(len(ids) == len(set(ids)), f"{key}.acceptance: duplicate ids")
+    try:
+        tuple(TopologicalSorter({item["key"]: item.get("depends_on", []) for item in issues}).static_order())
+    except CycleError as exc:
+        raise GoalError(f"dependency cycle: {' -> '.join(exc.args[1])}")
+    numbers = [item["number"] for item in issues if item.get("number")]
+    need(len(numbers) == len(set(numbers)), "an existing issue number is used twice")
+    return contract
+
+
+def validate_policy(policy):
+    need(set(policy) == set(DEFAULT_POLICY), "policy fields are incomplete")
+    need(policy["merge_deploys"] in ("yes", "no", "unknown"), "merge_deploys: yes, no or unknown")
+    need(policy["merge_deploys"] != "no" or policy["evidence"].strip(), "merge_deploys=no needs evidence")
+    need(policy["merge_method"] in ("merge", "squash", "rebase"), "merge_method: merge, squash or rebase")
+    return policy
+
+
+def acceptance_text(issue):
+    """One rendering for the GitHub issue, the plan, the implementation and both reviews."""
+    return "\n".join(f"- {item['id']}\n  - Given: {item['given']}\n  - When: {item['when']}\n"
+                     f"  - Then: {item['then']}\n  - Check: {item['check']}" for item in issue["acceptance"])
+
+
+def bullets(items):
+    return "\n".join(f"- {item}" for item in items) or "- none"
+
+
+def decisions_text(contract, answers=()):
+    lines = [f"{item['id']}: {item['question']} -> {item['answer']}" for item in contract["decisions"]]
+    lines += [f"{item['id']} (answered by the user during the run): {item['text']} -> {item['answer']}"
+              for item in answers]
+    return bullets(lines)
+
+
+def render_brief(name, **values):
+    text = (BRIEFS / f"{name}.md").read_text(encoding="utf-8")
+    fields = set(re.findall(r"\{\{(\w+)\}\}", text))
+    need(fields <= set(values), f"brief {name} lacks {sorted(fields - set(values))}")
+    return re.sub(r"\{\{(\w+)\}\}", lambda match: str(values[match[1]]), text)
+
+
+# ---------------------------------------------------------------- repository and stored state
+
+class Store:
+    def __init__(self, cwd=None):
+        listing = out(["git", "worktree", "list", "--porcelain"], cwd=cwd)
+        self.root = Path(listing.splitlines()[0].split(" ", 1)[1]).resolve()
+        common = out(["git", "rev-parse", "--path-format=absolute", "--git-common-dir"], cwd=cwd)
+        self.base = Path(common).resolve() / "agent-workflow"
+
+    def dir(self, goal):
+        need(re.fullmatch(r"[a-z0-9][a-z0-9-]{2,60}", goal), f"invalid goal id: {goal!r}")
+        return self.base / "goals" / goal
+
+    def goals(self):
+        folder = self.base / "goals"
+        return sorted(path.name for path in folder.iterdir() if (path / "state.json").exists()) \
+            if folder.is_dir() else []
+
+    def load(self, goal):
+        folder = self.dir(goal)
+        need((folder / "state.json").exists(), f"no approved goal {goal}; known: {', '.join(self.goals()) or 'none'}")
+        return read_json(folder / "contract.json"), read_json(folder / "state.json")
+
+    def policy(self):
+        path = self.base / "goal-policy.json"
+        return {**DEFAULT_POLICY, **(read_json(path) if path.exists() else {})}
+
+    def event(self, goal, **fields):
+        path = self.dir(goal) / "events.jsonl"
+        path.parent.mkdir(parents=True, exist_ok=True)
+        with open(path, "a", encoding="utf-8") as stream:
+            stream.write(json.dumps({"at": now(), **fields}, ensure_ascii=False) + "\n")
+
+
+def load_profiles():
+    path = Path(os.environ.get("PASEO_HOME") or Path.home() / ".paseo") / "config.json"
+    try:
+        entries = read_json(path)["daemon"]["agentProfiles"]
+    except (OSError, ValueError, KeyError) as exc:
+        raise GoalError(f"cannot read agent profiles from {path}: {exc}")
+    found = {}
+    for name in sorted(set(ROLES.values())):
+        matches = [item for item in entries if item.get("name") == name]
+        need(len(matches) == 1, f"Paseo agent profile {name!r}: expected one, found {len(matches)}")
+        fields = {key: matches[0].get(key) for key in ("provider", "model", "modeId", "thinkingOptionId")}
+        need(all(fields.values()), f"Paseo agent profile {name!r} needs provider, model, modeId and thinkingOptionId")
+        found[name] = fields
+    return found
+
+
+def new_issue_state():
+    return {"phase": "waiting", "number": None, "worktree": None, "branch": None, "pr": None, "sha": None,
+            "impl": None, "turn": None, "counts": {}, "plan": None, "mode": "implement", "repairs": 0, "replans": 0,
+            "consults": 0, "syncs": 0, "findings": [], "notes": [], "criteria": {}, "claims": [],
+            "reviewed_sha": None, "passed_sha": None, "merge_approved": None, "scope": "full", "tripwire": None,
+            "decisions": [], "nonblocking": [], "report": None, "pushed_at": None, "merge_sha": None,
+            "merged_at": None, "errors": 0, "retry_at": None, "reason": None}
+
+
+# ---------------------------------------------------------------- Paseo
+
+def paseo_env(sender=None):
+    env = {key: value for key, value in os.environ.items() if key not in CALLER_ENV}
+    if sender:
+        env["PASEO_AGENT_ID"] = sender
+    return env
+
+
+def worker_env(folder):
+    """No GitHub login, push target, SSH or Railway token for agents; only the runner publishes."""
+    empty = folder / "no-gh"
+    empty.mkdir(parents=True, exist_ok=True)
+    return {"GH_CONFIG_DIR": str(empty), "GH_TOKEN": "", "GITHUB_TOKEN": "", "RAILWAY_TOKEN": "disabled",
+            "GIT_SSH_COMMAND": "false", "GIT_CONFIG_COUNT": "1", "GIT_CONFIG_KEY_0": "remote.origin.pushurl",
+            "GIT_CONFIG_VALUE_0": "/nonexistent/push-disabled"}
+
+
+def paseo_json(*args, sender=None):
+    return parse_json(out(["paseo", *args, "--json"], env=paseo_env(sender)), f"paseo {args[0]}")
+
+
+def agent_find(labels):
+    args = ["ls", "-g", "-a"]
+    for key, value in labels.items():
+        args += ["--label", f"{key}={value}"]
+    listing = paseo_json(*args)
+    return listing[0]["id"] if listing else None
+
+
+def agent_start(profile, cwd, title, labels, env, prompt):
+    args = ["run", "--no-wait", "--new-workspace", "local", "--cwd", str(cwd), "--provider", profile["provider"],
+            "--model", profile["model"], "--mode", profile["modeId"], "--thinking", profile["thinkingOptionId"],
+            "--title", title]
+    for key, value in labels.items():
+        args += ["--label", f"{key}={value}"]
+    for key, value in env.items():
+        args += ["--env", f"{key}={value}"]
+    started = paseo_json(*args, prompt)
+    if Path(started["cwd"]).resolve() != Path(cwd).resolve():
+        run(["paseo", "archive", started["agentId"], "--force"], env=paseo_env(), check=False)
+        raise GoalError(f"Paseo started {title} in {started['cwd']} instead of {cwd}")
+    return started["agentId"]
+
+
+def agent_log(agent):
+    return paseo_json("logs", agent).get("items", [])
+
+
+def message_text(item):
+    if item.get("type") == "user_message":
+        return item.get("text") or ""
+    return (item.get("agentMessage") or {}).get("text") or ""
+
+
+def agent_reply(items, marker):
+    """(turn was delivered, assistant text after it)."""
+    position = next((index for index in range(len(items) - 1, -1, -1) if marker in message_text(items[index])), None)
+    if position is None:
+        return False, None
+    return True, "".join(item.get("text") or "" for item in items[position:]
+                         if item.get("type") == "assistant_message")
+
+
+REPLY = {
+    "plan": {"summary": str, "files": list, "steps": list, "verify": list, "decisions": list, "contradictions": list},
+    "impl": {"status": str, "cwd": str, "start_sha": str, "head_sha": str, "summary": str, "tests": list,
+             "real_check": str, "decisions": list, "question": (dict, type(None))},
+    "review": {"sha": str, "verdict": str, "criteria": list, "blocking": list, "nonblocking": list,
+               "decisions": list},
+}
+REPLY["rereview"] = REPLY["review"]
+
+
+def reply_problem(role, value):
+    if value is None:
+        return f"no JSON object with keys {sorted(REPLY[role])}"
+    for key, kind in REPLY[role].items():
+        if not isinstance(value[key], kind):
+            return f"{key} has the wrong type"
+    for item in value["decisions"] + ([value["question"]] if value.get("question") else []):
+        if not isinstance(item, dict) or not str(item.get("question", "")).strip() or not item.get("category"):
+            return "each decision needs category and question"
+        if item["category"] not in CRITICAL | {"normal"}:
+            return f"unknown decision category {item['category']!r}"
+    if role == "impl" and value["status"] not in ("done", "blocked"):
+        return "status must be done or blocked"
+    if role == "impl" and value["status"] == "blocked" and not value["question"]:
+        return "blocked needs a question"
+    if role in ("review", "rereview"):
+        if value["verdict"] not in ("PASS", "FAIL"):
+            return "verdict must be PASS or FAIL"
+        if any(not isinstance(item, dict) or item.get("status") not in ("pass", "fail", "unverified")
+               for item in value["criteria"]):
+            return "each criterion needs id and status pass, fail or unverified"
+        if any(not isinstance(item, dict) or not str(item.get("scenario", "")).strip() for item in value["blocking"]):
+            return "each blocking finding needs a scenario"
+        if value["verdict"] == "FAIL" and not value["blocking"] \
+                and all(item["status"] == "pass" for item in value["criteria"]):
+            return "FAIL needs a blocking finding or a criterion that does not pass"
+    return None
+
+
+# ---------------------------------------------------------------- runner
+
+class Runner:
+    def __init__(self, store, goal):
+        self.store, self.goal, self.folder = store, goal, store.dir(goal)
+        self.contract, self.state = store.load(goal)
+        self.specs = {item["key"]: item for item in self.contract["issues"]}
+        self.moved = False
+
+    # -- storage and messages
+
+    def save(self):
+        write_json(self.folder / "state.json", self.state)
+
+    def event(self, kind, issue=None, **fields):
+        self.store.event(self.goal, kind=kind, issue=issue, **fields)
+
+    def move(self, key, phase, **fields):
+        item = self.state["issues"][key]
+        self.event("phase", key, frm=item["phase"], to=phase)
+        item.update(phase=phase, errors=0, **fields)
+        self.moved = True
+        self.save()
+
+    def notify(self, ident, text):
+        if ident in self.state["notified"]:
+            return
+        self.state["outbox"].append({"id": ident, "text": clip(text, 600)})
+        self.state["notified"].append(ident)
+        self.event("notify", id=ident)
+        self.save()
+
+    def flush(self):
+        lead = self.state.get("lead")
+        while lead and self.state["outbox"]:
+            message = self.state["outbox"][0]
+            prompt = (f"[goalctl] {self.goal}: {message['text']}\nThis is a runner event, not a user message. "
+                      f"Follow the goal skill's event section; read details with `goalctl.py status {self.goal}`.")
+            # Queued delivery needs an agent sender; a person's send would interrupt a running turn.
+            if run(["paseo", "send", lead, "--no-wait", "--behavior", "queue", "--prompt", prompt],
+                   env=paseo_env(lead), check=False).returncode:
+                return
+            self.state["outbox"].pop(0)
+            self.save()
+
+    def ask(self, key, kind, text, resume, category="normal", options=(), recommendation="", grant=None):
+        ident = f"Q{len(self.state['questions']) + 1}"
+        self.state["questions"].append({"id": ident, "issue": key, "kind": kind, "category": category, "text": text,
+                                        "options": list(options), "recommendation": recommendation,
+                                        "resume": resume, "grant": grant, "answer": None})
+        self.event("question", key, id=ident, category=category)
+        if key:
+            self.move(key, "question", reason=clip(text, 300))
+        self.notify(ident, f"{ident}{f' on {key}' if key else ''} needs the user ({kind}, {category}): {text}")
+
+    def stop(self, key, reason):
+        self.move(key, "stopped", reason=clip(reason, 400))
+        self.notify(f"stop-{key}-{len(self.state['notified'])}", f"{key} stopped: {reason}")
+
+    # -- inbox: answers and amendments written by other processes
+
+    def inbox(self):
+        for path in sorted((self.folder / "inbox").glob("*.json")):
+            value = read_json(path)
+            try:
+                if value["type"] == "answer":
+                    self.apply_answer(value)
+                else:
+                    self.apply_amendment(value["contract"])
+            except GoalError as exc:
+                self.notify(f"rejected-{path.stem}", f"a contract amendment was rejected: {exc}")
+            self.save()
+            path.unlink()
+
+    def apply_answer(self, value):
+        question = next((item for item in self.state["questions"] if item["id"] == value["id"]), None)
+        if question is None or question["answer"] is not None:
+            return
+        question["answer"] = value["text"]
+        self.event("answer", question["issue"], id=value["id"])
+        key = question["issue"]
+        if key is None:
+            if value["allow"]:
+                self.state["halted"] = None
+                return
+            for other, item in self.state["issues"].items():
+                if item["phase"] not in TERMINAL | {"verify"}:
+                    self.drop_agent(item)
+                    self.stop(other, "declined after an unexpected deployment trace")
+            return
+        if self.state["issues"][key]["phase"] != "question":
+            return
+        if question["kind"] == "gate" and not value["allow"]:
+            self.stop(key, f"declined: {question['text']}")
+            return
+        item = self.state["issues"][key]
+        if question["grant"] == "merge":
+            item["merge_approved"] = item["sha"]
+        if question["kind"] == "decision":
+            item["notes"].append(f"User answer to {question['id']} ({question['text']}): {value['text']}")
+        item["turn"] = None
+        self.move(key, question["resume"], reason=None)
+
+    def drop_agent(self, item):
+        """End a running turn so that a later turn never becomes a second writer."""
+        turn = item["turn"]
+        if turn and turn["agent"]:
+            run(["paseo", "archive", turn["agent"], "--force"], env=paseo_env())
+            if item["impl"] == turn["agent"]:
+                item["impl"] = None
+        item["turn"] = None
+
+    def apply_amendment(self, contract):
+        removed = set(self.state["issues"]) - {item["key"] for item in contract["issues"]}
+        need(all(self.state["issues"][key]["phase"] in ("waiting", "stopped") for key in removed),
+             "only issues that have not started can be removed")
+        for spec_item in contract["issues"]:
+            item = self.state["issues"].get(spec_item["key"])
+            need(not item or item["phase"] not in ("merged", "verify")
+                 or canonical(self.specs[spec_item["key"]]) == canonical(spec_item),
+                 f"{spec_item['key']} is merged; its contract cannot change")
+        for spec_item in contract["issues"]:
+            key = spec_item["key"]
+            item = self.state["issues"].get(key)
+            old = self.specs.get(key)
+            if item is None:
+                self.state["issues"][key] = new_issue_state()
+            elif item["phase"] in ("merged", "verify"):
+                continue
+            elif canonical(old) != canonical(spec_item) or item["phase"] == "stopped":
+                self.drop_agent(item)
+                item.update(phase="waiting", plan=None, mode="implement", repairs=0, replans=0, consults=0, syncs=0,
+                            findings=[], claims=[], criteria={}, reviewed_sha=None, passed_sha=None,
+                            merge_approved=None, scope="full", reason=None, errors=0, retry_at=None,
+                            notes=["The user approved an amended contract for this issue."])
+                for question in self.state["questions"]:
+                    if question["issue"] == key and question["answer"] is None:
+                        question["answer"] = "superseded by an approved contract amendment"
+        for key in removed:
+            del self.state["issues"][key]
+        self.contract = contract
+        self.specs = {item["key"]: item for item in contract["issues"]}
+        self.state["contract_digest"] = digest(contract)
+        write_json(self.folder / "contract.json", contract)
+        self.event("amended", digest=self.state["contract_digest"])
+
+    # -- loop
+
+    def tick(self):
+        self.inbox()
+        if digest(read_json(self.folder / "contract.json")) != self.state["contract_digest"]:
+            raise GoalError("contract.json no longer matches the approved digest")
+        for key in self.state["issues"]:
+            item = self.state["issues"][key]
+            if item.get("retry_at") and time.time() < item["retry_at"]:
+                continue
+            phase = item["phase"]
+            if phase in TERMINAL or phase == "question":
+                continue
+            try:
+                getattr(self, f"on_{phase}")(key, item, self.specs[key])
+                item["errors"], item["retry_at"] = 0, None
+            except GoalError as exc:
+                self.ask(key, "gate", f"{exc}. Allow a retry of {phase} after fixing it?", phase)
+            except Exception as exc:  # external or unexpected: keep state, back off, tell the lead once
+                item["errors"] += 1
+                item["retry_at"] = time.time() + min(300, POLL_SECONDS * 2 ** min(item["errors"], 5))
+                self.event("error", key, phase=phase, error=clip(f"{type(exc).__name__}: {exc}", 400))
+                if item["errors"] == 8:
+                    self.notify(f"error-{key}-{phase}-{item['sha']}", f"{key} keeps failing in {phase}: {exc}")
+            self.save()
+        self.block_dependents()
+        self.flush()
+        return self.in_flight()
+
+    def block_dependents(self):
+        for key, item in self.state["issues"].items():
+            if item["phase"] == "waiting":
+                failed = [dep for dep in self.specs[key].get("depends_on", [])
+                          if self.state["issues"][dep]["phase"] == "stopped"]
+                if failed:
+                    self.stop(key, f"prerequisite {', '.join(failed)} stopped")
+
+    def in_flight(self):
+        phases = {item["phase"] for item in self.state["issues"].values()}
+        if phases <= TERMINAL:
+            if self.state["phase"] != "done":
+                self.state["phase"] = "done"
+                counts = [item["phase"] for item in self.state["issues"].values()]
+                self.notify(f"done-{self.state['contract_digest'][-8:]}",
+                            f"finished: {counts.count('merged')} merged, {counts.count('stopped')} stopped. "
+                            "Report to the user; deployment needs their approval.")
+                self.flush()
+            return False
+        self.state["phase"] = "running"
+        if phases & ACTIVE and not (self.state["halted"] and phases & ACTIVE <= {"merge"}):
+            return True
+        return any(self.startable(key) for key, item in self.state["issues"].items() if item["phase"] == "waiting")
+
+    # -- scheduling
+
+    def touches(self, key):
+        plan = self.state["issues"][key]["plan"]
+        return sorted({*self.specs[key]["touches"], *(plan["files"] if plan else [])})
+
+    def overlapping(self, key, phases):
+        return [other for other, item in self.state["issues"].items()
+                if other != key and item["phase"] in phases and any(
+                    taskctl.touch_overlaps(left, right) for left in self.touches(key) for right in self.touches(other))]
+
+    def busy(self, item):
+        """Holds a worktree with work in it, including while it waits for the user."""
+        return item["phase"] in ACTIVE or (item["phase"] == "question" and item["worktree"])
+
+    def startable(self, key):
+        issues = self.state["issues"]
+        return not self.state["halted"] and all(issues[dep]["phase"] == "merged" for dep in self.specs[key].get("depends_on", [])) \
+            and sum(item["phase"] in ACTIVE for item in issues.values()) < MAX_PARALLEL \
+            and not [other for other in self.overlapping(key, ACTIVE | {"question"}) if self.busy(issues[other])]
+
+    def on_waiting(self, key, item, issue):
+        if self.startable(key):
+            self.move(key, "setup")
+
+    # -- setup
+
+    def marker(self, key):
+        return f"<!-- goalctl:{self.goal}:{key} -->"
+
+    def gh(self, *args, stdin=None):
+        return out(["gh", *args], cwd=self.store.root, stdin=stdin)
+
+    def gh_json(self, *args):
+        return parse_json(self.gh(*args), f"gh {args[0]}")
+
+    def issue_body(self, key, issue):
+        deps = [f"#{self.state['issues'][dep]['number']}" for dep in issue.get("depends_on", [])]
+        return (f"## Summary\n{issue['summary']}\n\n## Goal\n{self.contract['outcome']}\n\n"
+                f"## Acceptance Criteria\n{acceptance_text(issue)}\n\n"
+                f"## Decisions\n{decisions_text(self.contract)}\n\n"
+                f"## Out of Scope\n{bullets(issue.get('out_of_scope', []))}\n\n"
+                f"## Dependencies\n- Depends on: {', '.join(deps) or 'none'}\n\n{self.marker(key)}\n")
+
+    def on_setup(self, key, item, issue):
+        repo = self.contract["repo"]
+        if not item["number"]:
+            if issue.get("number"):
+                found = self.gh_json("issue", "view", issue["number"], "--repo", repo, "--json", "number,state")
+                need(found["state"] == "OPEN", f"issue #{issue['number']} is not open")
+                item["number"] = found["number"]
+            else:
+                listing = self.gh_json("issue", "list", "--repo", repo, "--state", "all", "--limit", "500",
+                                       "--json", "number,body")
+                match = [entry["number"] for entry in listing if self.marker(key) in (entry["body"] or "")]
+                if match:
+                    item["number"] = min(match)
+                else:
+                    url = self.gh("issue", "create", "--repo", repo, "--title", issue["title"], "--body-file", "-",
+                                  stdin=self.issue_body(key, issue))
+                    item["number"] = int(url.rstrip("/").rsplit("/", 1)[1])
+            self.event("issue", key, number=item["number"])
+            self.save()
+        entry = self.task("workspace", "get", "--issue", item["number"], "--base", self.contract["base"])
+        self.task("workspace", "claim", "--issue", item["number"], "--owner", f"goal:{self.goal}")
+        self.task("workspace", "state", "--issue", item["number"], "--set", "running")
+        item.update(worktree=entry["worktree"], branch=entry["branch"])
+        self.fresh_start(key, item)
+        self.move(key, "plan")
+
+    def task(self, *args):
+        result = run(["python3", TASKCTL, *args], cwd=self.store.root, check=False)
+        need(result.returncode == 0, clip(result.stderr, 300))
+        return json.loads(result.stdout)
+
+    def git(self, item, *args, check=True):
+        return out(["git", *args], cwd=item["worktree"], check=check)
+
+    def head(self, item):
+        return self.git(item, "rev-parse", "HEAD")
+
+    def base_ref(self):
+        return f"origin/{self.contract['base']}"
+
+    def fetch(self, item):
+        self.git(item, "fetch", "-q", "origin", self.contract["base"])
+
+    def merge_base(self, item, head="HEAD"):
+        return self.git(item, "merge-base", self.base_ref(), head)
+
+    def fresh_start(self, key, item):
+        """An issue without commits always starts from the latest base."""
+        self.fetch(item)
+        need(not self.git(item, "status", "--porcelain"), f"{key} worktree has uncommitted changes")
+        if self.head(item) == self.merge_base(item):
+            self.git(item, "merge", "-q", "--ff-only", self.base_ref())
+        item["sha"] = self.head(item)
+
+    # -- agent turns
+
+    def turn(self, key, role, prompt, cwd, agent=None):
+        """Start or poll one agent turn. Returns its validated reply, or None while it runs."""
+        item = self.state["issues"][key]
+        turn = item["turn"]
+        if not turn or turn["role"] != role:
+            count = item["counts"].get(role, 0) + 1
+            item["counts"][role] = count
+            turn = item["turn"] = {"role": role, "name": f"{role}-{count}", "agent": agent, "nudges": 0,
+                                   "at": time.time(), "sent": False}
+            self.save()
+        marker = f"[goalctl {self.goal}/{key}/{turn['name']}/{turn['nudges']}]"
+        labels = {"goal": self.goal, "goal-issue": key, "goal-turn": turn["name"]}
+        if not turn["sent"]:
+            text = f"{marker}\n{prompt}"
+            need(len(text.encode()) < 120000, "the brief is too large for one prompt")
+            if turn["agent"] and paseo_json("inspect", turn["agent"]).get("Archived"):
+                turn["agent"] = None
+            if turn["agent"] is None:
+                turn["agent"] = agent_find(labels) or agent_start(
+                    self.state["profiles"][ROLES[role]], cwd, f"{key} #{item['number']} {turn['name']}", labels,
+                    worker_env(self.folder), text)
+            elif not agent_reply(agent_log(turn["agent"]), marker)[0]:
+                out(["paseo", "send", turn["agent"], "--no-wait", "--prompt", text], env=paseo_env())
+            turn["sent"] = True
+            self.event("turn", key, turn=turn["name"], agent=turn["agent"])
+            self.save()
+            return None
+        info = paseo_json("inspect", turn["agent"])
+        if info.get("PendingPermissions"):
+            self.notify(f"permit-{key}-{turn['name']}-{turn['nudges']}",
+                        f"{key} {turn['name']} (agent {turn['agent']}) waits for a permission decision in Paseo.")
+            return None
+        if info["Status"] not in ("idle", "error", "closed"):
+            if time.time() - turn["at"] > TURN_ALERT_SECONDS:
+                self.notify(f"slow-{key}-{turn['name']}", f"{key} {turn['name']} has run for over 90 minutes.")
+            return None
+        delivered, text = agent_reply(agent_log(turn["agent"]), marker)
+        if not delivered and time.time() - turn["at"] < 120:
+            return None
+        value = last_object(text or "", set(REPLY[role]))
+        problem = reply_problem(role, value)
+        if problem is None:
+            self.event("reply", key, turn=turn["name"], seconds=int(time.time() - turn["at"]))
+            write_json(self.folder / "replies" / f"{key}-{turn['name']}.json", value)
+            return value
+        if turn["nudges"] >= MAX_NUDGES:
+            item["turn"] = None
+            raise GoalError(f"{turn['name']} gave no usable result ({info['Status']}: {problem})")
+        turn["nudges"] += 1
+        nudge = f"[goalctl {self.goal}/{key}/{turn['name']}/{turn['nudges']}]"
+        out(["paseo", "send", turn["agent"], "--no-wait", "--prompt",
+             f"{nudge}\nYour result was not usable: {problem}. Finish the assigned work if it is incomplete, then "
+             "reply with exactly one JSON object in the format from the brief."], env=paseo_env())
+        turn["at"] = time.time()
+        self.event("nudge", key, turn=turn["name"], problem=problem)
+        self.save()
+        return None
+
+    def decisions(self, key, item, reply, resume):
+        """Log ordinary decisions; stop the issue for critical ones. True when it must wait."""
+        critical = [entry for entry in reply["decisions"] if entry["category"] in CRITICAL]
+        item["decisions"] += [entry for entry in reply["decisions"] if entry["category"] == "normal"]
+        if not critical:
+            return False
+        first = critical[0]
+        text = "; ".join(entry["question"] for entry in critical)
+        self.ask(key, "decision", text, resume, first["category"],
+                 [str(option) for entry in critical for option in entry.get("options", [])],
+                 "; ".join(str(entry.get("recommendation", "")) for entry in critical))
+        return True
+
+    def context(self, key, item, issue):
+        answers = [{"id": entry["id"], "text": entry["text"], "answer": entry["answer"]}
+                   for entry in self.state["questions"]
+                   if entry["issue"] == key and entry["kind"] == "decision" and entry["answer"]]
+        return {"repo": self.contract["repo"], "key": key, "number": item["number"], "title": issue["title"],
+                "summary": issue["summary"], "outcome": self.contract["outcome"], "cwd": item["worktree"],
+                "branch": item["branch"], "sha": item["sha"], "base": self.base_ref(),
+                "acceptance": acceptance_text(issue), "decisions": decisions_text(self.contract, answers),
+                "out_of_scope": bullets(issue.get("out_of_scope", [])),
+                "evidence": bullets(self.contract["evidence"]), "notes": bullets(item["notes"])}
+
+    # -- plan
+
+    def on_plan(self, key, item, issue):
+        if not item["turn"]:
+            self.fresh_start(key, item)
+        reply = self.turn(key, "plan", render_brief("plan", **self.context(key, item, issue),
+                                                    findings=self.findings_text(item["findings"])), item["worktree"])
+        if reply is None:
+            return
+        need(self.head(item) == item["sha"] and not self.git(item, "status", "--porcelain"),
+             "the planner changed the worktree")
+        if reply["contradictions"]:
+            self.ask(key, "decision", "The plan contradicts the contract: " + "; ".join(map(str, reply["contradictions"])),
+                     "plan", "contract_change")
+            return
+        if self.decisions(key, item, reply, "plan"):
+            return
+        item.update(plan=reply, turn=None, mode="implement")
+        others = [other for other in self.overlapping(key, (ACTIVE | {"question"}) - {"setup", "plan"})
+                  if self.busy(self.state["issues"][other])]
+        if others and self.head(item) == self.merge_base(item):
+            # Same files as running work: wait and plan again from the merged base.
+            self.event("held", key, behind=others)
+            self.move(key, "waiting")
+            return
+        self.move(key, "implement")
+
+    def findings_text(self, findings):
+        return bullets(f"{entry['id']}: {entry['text']}" for entry in findings)
+
+    # -- implement and repair
+
+    def on_implement(self, key, item, issue):
+        plan = item["plan"]
+        values = {**self.context(key, item, issue), "findings": self.findings_text(item["findings"]),
+                  "plan": json.dumps({name: plan[name] for name in ("summary", "files", "steps", "verify")},
+                                     indent=1, ensure_ascii=False)}
+        brief = "repair" if item["mode"] == "repair" and item["impl"] else "implement"
+        reply = self.turn(key, "impl", render_brief(brief, **values), item["worktree"], item["impl"])
+        if reply is None:
+            return
+        item["impl"] = item["turn"]["agent"]
+        head = self.head(item)
+        wrong = None
+        if Path(reply["cwd"]).resolve() != Path(item["worktree"]).resolve():
+            wrong = f"worked in {reply['cwd']}"
+        elif reply["start_sha"] != item["sha"]:
+            wrong = f"started at {reply['start_sha']}, assigned {item['sha']}"
+        elif self.git(item, "rev-parse", "--abbrev-ref", "HEAD") != item["branch"]:
+            wrong = "left the assigned branch"
+        if wrong:
+            raise GoalError(f"implementation {wrong}")
+        if reply["status"] == "blocked":
+            question = reply["question"]
+            item["turn"] = None
+            if question["category"] in CRITICAL:
+                self.decisions(key, item, {"decisions": [question]}, "implement")
+            elif item["consults"] < 2:
+                item["consults"] += 1
+                item["notes"].append(f"The implementer is blocked and asks the planner: {question['question']}")
+                item["sha"] = head
+                self.move(key, "plan")
+            else:
+                self.ask(key, "decision", question["question"], "implement", "normal", question.get("options", []))
+            return
+        need(reply["head_sha"] == head, f"reported {reply['head_sha']}, worktree is at {head}")
+        need(not self.git(item, "status", "--porcelain"), "implementation left uncommitted changes")
+        need(head != item["sha"] or item["pr"], "implementation made no commit")
+        if self.decisions(key, item, reply, "implement"):
+            item["sha"] = head
+            return
+        item.update(sha=head, report={name: reply[name] for name in ("summary", "tests", "real_check")},
+                    findings=[], turn=None, notes=[])
+        self.move(key, "publish")
+
+    def repair(self, key, item, findings, counted=True):
+        item["findings"] = findings
+        if not counted or (item["replans"] == 0 and item["repairs"] < REPAIRS_BEFORE_REPLAN):
+            item["repairs"] += counted
+            item["mode"] = "repair"
+            self.move(key, "implement", turn=None)
+        elif item["replans"] == 0:
+            item.update(replans=1, scope="full", criteria={}, claims=[], reviewed_sha=None)
+            item["notes"].append("Earlier repairs failed. Find the shared cause and replace the approach if needed.")
+            self.move(key, "plan", turn=None)
+        else:
+            self.stop(key, "still failing after two repairs and one new plan: "
+                      + "; ".join(entry["text"] for entry in findings))
+
+    # -- publish and CI
+
+    def on_publish(self, key, item, issue):
+        repo, branch = self.contract["repo"], item["branch"]
+        self.git(item, "push", "-q", "-u", "origin", f"HEAD:refs/heads/{branch}")
+        found = self.gh_json("pr", "list", "--repo", repo, "--head", branch, "--state", "all",
+                             "--json", "number,state,baseRefName,body")
+        mine = [entry for entry in found if self.marker(key) in (entry["body"] or "") and entry["state"] != "CLOSED"]
+        need(mine or not [entry for entry in found if entry["state"] == "OPEN"],
+             f"another open PR already uses branch {branch}")
+        if mine:
+            need(mine[0]["baseRefName"] == self.contract["base"], f"PR #{mine[0]['number']} has another base")
+            item["pr"] = mine[0]["number"]
+        else:
+            report = item["report"]
+            body = (f"## Summary\n{report['summary']}\n\nCloses #{item['number']}\n\n"
+                    f"## Acceptance Criteria\n{acceptance_text(issue)}\n\n"
+                    f"## Verification\n{bullets(report['tests'])}\n- Real behavior: {report['real_check']}\n\n"
+                    f"{self.marker(key)}\n")
+            url = self.gh("pr", "create", "--repo", repo, "--head", branch, "--base", self.contract["base"],
+                          "--title", issue["title"], "--body-file", "-", stdin=body)
+            item["pr"] = int(url.rstrip("/").rsplit("/", 1)[1])
+            self.event("pr", key, number=item["pr"])
+        self.move(key, "ci", pushed_at=time.time())
+
+    def pr_view(self, item):
+        return self.gh_json("pr", "view", item["pr"], "--repo", self.contract["repo"], "--json",
+                            "state,headRefOid,baseRefName,mergeable,mergeCommit,statusCheckRollup")
+
+    def ci_result(self, item, view):
+        """('wait'|'pass'|'fail'|'infra', names) for the checks on the PR head."""
+        checks = {}
+        for entry in view["statusCheckRollup"] or []:
+            name = entry.get("name") or entry.get("context")
+            done = entry.get("status", "COMPLETED") == "COMPLETED"
+            value = (entry.get("conclusion") or entry.get("state") or "") if done else "PENDING"
+            checks.setdefault(name, []).append((value or "PENDING", entry.get("detailsUrl") or ""))
+        results = {name: [value for value, _ in entries] for name, entries in checks.items()}
+        failed = sorted(name for name, values in results.items() if set(values) & CI_FAIL)
+        if failed:
+            return "fail", [(name, url) for name in failed for value, url in checks[name] if value in CI_FAIL]
+        infra = sorted(name for name, values in results.items() if set(values) & CI_INFRA)
+        if infra:
+            return "infra", [(name, "") for name in infra]
+        required = self.contract["policy"]["required_checks"]
+        missing = [name for name in required if set(results.get(name, ["PENDING"])) != {"SUCCESS"}]
+        pending = [name for name, values in results.items() if not set(values) <= CI_OK]
+        if missing or pending:
+            return "wait", [(name, "") for name in sorted({*missing, *pending})]
+        if not results and time.time() - (item["pushed_at"] or 0) < NO_CHECKS_GRACE:
+            return "wait", []
+        return "pass", []
+
+    def on_ci(self, key, item, issue):
+        view = self.pr_view(item)
+        need(view["state"] == "OPEN", f"PR #{item['pr']} is {view['state']} before review")
+        if view["headRefOid"] != item["sha"]:
+            need(time.time() - item["pushed_at"] < 600, f"PR #{item['pr']} head is not the verified commit")
+            return
+        if view["mergeable"] == "CONFLICTING":
+            self.sync_base(key, item)
+            return
+        result, checks = self.ci_result(item, view)
+        if result == "fail":
+            self.repair(key, item, [{"id": f"CI-{index}", "text": f"CI check {name} failed. {self.ci_log(url)}",
+                                     "criterion": None} for index, (name, url) in enumerate(checks, 1)])
+        elif result == "infra":
+            raise GoalError(f"CI did not finish normally: {', '.join(name for name, _ in checks)}. "
+                            "Rerun it on GitHub")
+        elif result == "pass":
+            self.move(key, "merge" if item["passed_sha"] == item["sha"] else "review")
+        elif time.time() - item["pushed_at"] > 3600:
+            self.notify(f"ci-{key}-{item['sha']}", f"{key} has waited over 60 minutes for checks: "
+                        + ", ".join(name for name, _ in checks))
+
+    def ci_log(self, url):
+        match = re.search(r"/actions/runs/(\d+)(?:/job/(\d+))?", url)
+        if not match:
+            return ""
+        args = ["gh", "run", "view", match[1], "--repo", self.contract["repo"], "--log-failed"]
+        if match[2]:
+            args += ["--job", match[2]]
+        log = run(args, cwd=self.store.root, check=False).stdout
+        return "Log tail:\n" + log[-5000:] if log else ""
+
+    def sync_base(self, key, item):
+        """Bring the latest base into the branch. Its result needs CI and review again."""
+        item["syncs"] += 1
+        need(item["syncs"] <= MAX_SYNCS, f"{key} needed the base branch more than {MAX_SYNCS} times")
+        self.fetch(item)
+        if run(["git", "merge", "--no-edit", "-q", self.base_ref()], cwd=item["worktree"], check=False).returncode:
+            run(["git", "merge", "--abort"], cwd=item["worktree"], check=False)
+            self.event("conflict", key)
+            item["scope"] = "full"
+            self.repair(key, item, [{"id": "BASE-1", "criterion": None, "text":
+                                     f"Merge {self.base_ref()} (already fetched) and resolve the conflicts. "
+                                     "Keep both sides' behavior."}], counted=False)
+            return
+        item.update(sha=self.head(item), scope="full")
+        self.event("synced", key, sha=item["sha"])
+        self.move(key, "publish")
+
+    # -- review
+
+    def review_dir(self, key, item):
+        return self.store.root / ".worktrees" / f"review-{self.goal}-{key}-{item['sha'][:12]}"
+
+    def on_review(self, key, item, issue):
+        path = self.review_dir(key, item)
+        if not path.exists():
+            run(["git", "worktree", "prune"], cwd=self.store.root)
+            run(["git", "worktree", "add", "-q", "--detach", path, item["sha"]], cwd=self.store.root)
+        role = "rereview" if item["reviewed_sha"] else "review"
+        self.fetch(item)
+        base = self.merge_base(item, item["sha"])
+        delta = role == "rereview" and item["scope"] == "delta" and item["reviewed_sha"]
+        affected = [entry for entry in issue["acceptance"]
+                    if not delta or item["criteria"].get(entry["id"]) != "pass"
+                    or entry["id"] in {claim["criterion"] for claim in item["claims"]}]
+        values = {**self.context(key, item, issue), "cwd": path, "merge_base": base,
+                  "range": f"{item['reviewed_sha']}..{item['sha']}" if delta else f"{base}..{item['sha']}",
+                  "full_range": f"{base}..{item['sha']}",
+                  "acceptance": acceptance_text({"acceptance": affected}) if affected else "- none beyond the claims",
+                  "claims": self.findings_text(item["claims"])}
+        reply = self.turn(key, role, render_brief(role, **values), path)
+        if reply is None:
+            return
+        if reply["sha"] != item["sha"]:
+            raise GoalError(f"review covered {reply['sha']}, PR head is {item['sha']}")
+        wanted = {entry["id"] for entry in affected}
+        got = {entry.get("id"): entry["status"] for entry in reply["criteria"]}
+        run(["git", "worktree", "remove", "--force", path], cwd=self.store.root, check=False)
+        item["turn"] = None
+        item["nonblocking"] += [clip(json.dumps(entry, ensure_ascii=False), 400) for entry in reply["nonblocking"]]
+        if self.decisions(key, item, reply, "review"):
+            return
+        item["criteria"].update({ident: got.get(ident, "unverified") for ident in wanted})
+        item["criteria"].update({ident: status for ident, status in got.items()
+                                 if status != "pass" and ident in item["criteria"]})
+        item["reviewed_sha"] = item["sha"]
+        claims = [{"id": f"F{index}", "criterion": entry.get("criterion"),
+                   "text": f"{entry.get('path', '')}:{entry.get('line', '')} {entry['scenario']}"}
+                  for index, entry in enumerate(reply["blocking"], 1)]
+        claimed = {entry["criterion"] for entry in claims}
+        claims += [{"id": f"{ident}-{status}", "criterion": ident,
+                    "text": f"Acceptance {ident} is {status}; make its check pass and reproducible."}
+                   for ident, status in item["criteria"].items() if status != "pass" and ident not in claimed]
+        all_pass = all(item["criteria"].get(entry["id"]) == "pass" for entry in issue["acceptance"])
+        passed = reply["verdict"] == "PASS" and not claims and all_pass
+        self.event("review", key, role=role, sha=item["sha"], passed=passed, claims=len(claims))
+        if passed:
+            item["claims"] = []
+            self.move(key, "merge", passed_sha=item["sha"])
+            return
+        item.update(claims=claims, scope="delta")
+        self.repair(key, item, claims)
+
+    # -- merge
+
+    def on_merge(self, key, item, issue):
+        if self.state["halted"]:
+            return
+        if any(other["phase"] == "verify" for other in self.state["issues"].values()):
+            return  # the previous merge has not passed its deployment check
+        view = self.pr_view(item)
+        if view["state"] == "MERGED":
+            need(view["headRefOid"] == item["passed_sha"], f"PR #{item['pr']} was merged at an unreviewed commit")
+            self.merged(key, item, view)
+            return
+        need(view["state"] == "OPEN", f"PR #{item['pr']} is {view['state']}")
+        need(view["headRefOid"] == item["passed_sha"] == item["sha"], f"PR #{item['pr']} head changed after review")
+        need(view["baseRefName"] == self.contract["base"], f"PR #{item['pr']} base changed")
+        if view["mergeable"] == "UNKNOWN":
+            return
+        self.fetch(item)
+        base = self.merge_base(item)
+        changed = set(self.git(item, "diff", "--name-only", f"{base}..{self.base_ref()}").splitlines())
+        mine = set(self.git(item, "diff", "--name-only", f"{base}..HEAD").splitlines())
+        if view["mergeable"] == "CONFLICTING" or changed & mine:
+            self.sync_base(key, item)
+            return
+        result, checks = self.ci_result(item, view)
+        if result != "pass":
+            need(result == "wait", f"CI is {result} at merge: {', '.join(name for name, _ in checks)}")
+            return
+        policy = self.contract["policy"]
+        if item.get("merge_approved") != item["sha"]:
+            if not self.contract["permissions"]["merge"]:
+                self.ask(key, "gate", f"PR #{item['pr']} passed every gate. Allow the merge?", "merge",
+                         grant="merge")
+                return
+            if policy["merge_deploys"] != "no":
+                self.ask(key, "gate", f"PR #{item['pr']} passed every gate, but a merge may deploy "
+                         f"(merge_deploys={policy['merge_deploys']}). Allow the merge?", "merge", "deploy",
+                         grant="merge")
+                return
+        self.gh("pr", "merge", item["pr"], "--repo", self.contract["repo"], f"--{policy['merge_method']}",
+                "--match-head-commit", item["passed_sha"])
+        self.merged(key, item, self.pr_view(item))
+
+    def merged(self, key, item, view):
+        if view["state"] != "MERGED":
+            raise Transient(f"PR #{item['pr']} merge is not visible yet")
+        self.move(key, "verify", merge_sha=view["mergeCommit"]["oid"], merged_at=time.time())
+
+    def unexpected(self, sha):
+        repo, policy = self.contract["repo"], self.contract["policy"]
+        found = [f"deployment to {entry.get('environment')}"
+                 for entry in self.gh_json("api", f"repos/{repo}/deployments?sha={sha}")]
+        suites = self.gh_json("api", f"repos/{repo}/commits/{sha}/check-suites")["check_suites"]
+        found += [f"check from {entry['app']['slug']}" for entry in suites
+                  if entry.get("latest_check_runs_count") and entry["app"]["slug"] not in policy["known_apps"]]
+        statuses = self.gh_json("api", f"repos/{repo}/commits/{sha}/status")["statuses"]
+        found += [f"status {entry['context']}" for entry in statuses
+                  if entry["context"] not in policy["known_statuses"]]
+        return sorted(set(found))
+
+    def on_verify(self, key, item, issue):
+        """A merge must leave no deployment trace before the next merge or dependent issue."""
+        policy = self.contract["policy"]
+        found = self.unexpected(item["merge_sha"]) if policy["merge_deploys"] == "no" else []
+        if found and not self.state["halted"] and item.get("tripwire") != found:
+            item["tripwire"] = found
+            self.state["halted"] = f"{key} merge {item['merge_sha'][:12]}: {', '.join(found)}"
+            self.ask(None, "gate", f"The merge of PR #{item['pr']} triggered {', '.join(found)} although merges are "
+                     "registered as not deploying. Remaining merges are paused. Allow them?", None, "deploy")
+        if time.time() - item["merged_at"] < policy["settle_seconds"]:
+            return
+        self.task("workspace", "state", "--issue", item["number"], "--set", "done")
+        self.task("workspace", "release", "--issue", item["number"], "--owner", f"goal:{self.goal}")
+        self.move(key, "merged")
+
+
+# ---------------------------------------------------------------- commands
+
+def cmd_profiles(args, store):
+    return {"profiles": load_profiles()}
+
+
+def cmd_policy(args, store):
+    policy = store.policy()
+    changes = {name: getattr(args, name) for name in ("merge_deploys", "evidence", "merge_method")
+               if getattr(args, name) is not None}
+    for name in ("required_checks", "known_apps", "known_statuses"):
+        if getattr(args, name) is not None:
+            changes[name] = [item for item in getattr(args, name).split(",") if item]
+    if changes:
+        policy = validate_policy({**policy, **changes})
+        write_json(store.base / "goal-policy.json", policy)
+    return {"policy": policy}
+
+
+def cmd_draft(args, store):
+    contract = parse_contract(args.input)
+    contract["policy"] = validate_policy(store.policy())
+    validate_contract(contract)
+    load_profiles()
+    origin = out(["git", "remote", "get-url", "origin"], cwd=store.root).removesuffix(".git")
+    need(re.search(rf"(^|[/:]){re.escape(contract['repo'])}$", origin, re.IGNORECASE),
+         f"origin is not {contract['repo']}")
+    folder = store.dir(contract["goal"])
+    if (folder / "state.json").exists():
+        need(args.amend, f"goal {contract['goal']} exists; pass --amend to change it")
+    write_json(folder / "draft.json", contract)
+    return {"goal": contract["goal"], "digest": digest(contract), "issues": len(contract["issues"]),
+            "merge_deploys": contract["policy"]["merge_deploys"]}
+
+
+def parse_contract(source):
+    try:
+        text = sys.stdin.read() if source == "-" else Path(source).read_text(encoding="utf-8")
+        value = json.loads(text)
+    except (OSError, ValueError) as exc:
+        raise GoalError(f"invalid contract JSON: {exc}")
+    need(isinstance(value, dict), "contract must be an object")
+    value.pop("policy", None)
+    return value
+
+
+def cmd_approve(args, store):
+    folder = store.dir(args.goal)
+    need((folder / "draft.json").exists(), f"no draft for {args.goal}")
+    contract = read_json(folder / "draft.json")
+    need(digest(contract) == args.digest, "the draft changed after it was shown; show it again")
+    validate_contract(contract)
+    if (folder / "state.json").exists():
+        write_json(folder / "inbox" / f"{time.time_ns()}.json", {"type": "amend", "contract": contract})
+        (folder / "draft.json").unlink()
+        return {"goal": args.goal, "amended": True, **launch(store, args.goal)}
+    write_json(folder / "contract.json", contract)
+    write_json(folder / "state.json", {
+        "goal": args.goal, "contract_digest": args.digest, "approved_at": now(), "phase": "running", "halted": None,
+        "lead": os.environ.get("PASEO_AGENT_ID"), "profiles": load_profiles(), "questions": [], "notified": [],
+        "outbox": [], "issues": {item["key"]: new_issue_state() for item in contract["issues"]}})
+    (folder / "draft.json").unlink()
+    store.event(args.goal, kind="approved", digest=args.digest)
+    return {"goal": args.goal, "approved": True, "digest": args.digest}
+
+
+def unit(goal):
+    return f"goalctl-{goal}"
+
+
+def running(store, goal):
+    try:
+        with lock(store.dir(goal) / "runner.lock", probe=True):
+            return False
+    except GoalError:
+        return True
+
+
+def launch(store, goal):
+    store.load(goal)
+    if running(store, goal):
+        return {"runner": "already running"}
+    (store.dir(goal) / "stop").unlink(missing_ok=True)
+    if not shutil.which("systemd-run"):
+        return {"runner": "not started", "command": f"python3 {HERE} run {goal}"}
+    # A user service outlives the dialogue session; a process detached from an agent shell does not.
+    args = ["systemd-run", "--user", "--collect", "--quiet", f"--unit={unit(goal)}",
+            f"--working-directory={store.root}", "--property=Restart=on-failure", "--property=RestartSec=30"]
+    for name in ("PATH", "HOME", "PASEO_HOME", "SSH_AUTH_SOCK", "GH_CONFIG_DIR"):
+        if os.environ.get(name):
+            args.append(f"--setenv={name}={os.environ[name]}")
+    result = run([*args, sys.executable, HERE, "run", goal], check=False)
+    if result.returncode and "already" not in result.stderr:
+        return {"runner": "not started", "error": clip(result.stderr, 200), "command": f"python3 {HERE} run {goal}"}
+    return {"runner": "started", "unit": unit(goal)}
+
+
+def cmd_start(args, store):
+    return {"goal": args.goal, **launch(store, args.goal)}
+
+
+def cmd_resume(args, store):
+    """Reattach this session as the lead and restart the runner; the runner reconciles on its first tick."""
+    folder = store.dir(args.goal)
+    _, state = store.load(args.goal)
+    lead = os.environ.get("PASEO_AGENT_ID")
+    if lead and lead != state.get("lead"):
+        (folder / "stop").touch()
+        for _ in range(60):
+            if not running(store, args.goal):
+                break
+            time.sleep(1)
+        with lock(folder / "runner.lock"):
+            _, state = store.load(args.goal)
+            state["lead"] = lead
+            write_json(folder / "state.json", state)
+    return {"goal": args.goal, **launch(store, args.goal)}
+
+
+def cmd_stop(args, store):
+    store.load(args.goal)
+    (store.dir(args.goal) / "stop").touch()
+    return {"goal": args.goal, "stopping": True, "note": "agents that already run finish their turn"}
+
+
+def cmd_answer(args, store):
+    _, state = store.load(args.goal)
+    question = next((item for item in state["questions"] if item["id"] == args.question), None)
+    need(question and question["answer"] is None, f"no open question {args.question}")
+    if question["kind"] == "gate":
+        need(args.allow or args.deny, "this gate needs --allow or --deny")
+    else:
+        need(args.text, "this decision needs --text")
+    text = args.text or ("allowed" if args.allow else "denied")
+    write_json(store.dir(args.goal) / "inbox" / f"{time.time_ns()}.json",
+               {"type": "answer", "id": args.question, "text": text, "allow": bool(args.allow)})
+    return {"goal": args.goal, "question": args.question, **launch(store, args.goal)}
+
+
+def cmd_run(args, store):
+    """Exit 0 for every orderly end; only a crash makes the service manager restart the runner."""
+    folder = store.dir(args.goal)
+    try:
+        with lock(folder / "runner.lock"):
+            runner = Runner(store, args.goal)
+            while True:
+                try:
+                    runner.moved = False
+                    alive = runner.tick()
+                except GoalError as exc:
+                    runner.notify(f"fatal-{clip(exc, 60)}", f"the runner stopped: {exc}")
+                    runner.flush()
+                    return {"goal": args.goal, "error": str(exc)}
+                if args.once or (folder / "stop").exists():
+                    return {"goal": args.goal, "in_flight": alive, "phase": runner.state["phase"]}
+                if not alive and not list((folder / "inbox").glob("*.json")):
+                    return {"goal": args.goal, "in_flight": False, "phase": runner.state["phase"]}
+                time.sleep(POLL_SECONDS if alive and not runner.moved else 1)
+    except GoalError as exc:
+        return {"goal": args.goal, "error": str(exc)}
+
+
+def cmd_status(args, store):
+    if not args.goal:
+        return {"goals": [{"goal": name, "phase": read_json(store.dir(name) / "state.json")["phase"]}
+                          for name in store.goals()[-20:]]}
+    contract, state = store.load(args.goal)
+    issues = {}
+    for key, item in state["issues"].items():
+        line = item["phase"]
+        line += f" #{item['number']}" if item["number"] else ""
+        line += f" PR{item['pr']}" if item["pr"] else ""
+        line += f" {item['turn']['name']}" if item["turn"] else ""
+        line += f" ({clip(item['reason'], 160)})" if item["reason"] else ""
+        issues[key] = line
+    questions = [{"id": item["id"], "issue": item["issue"], "kind": item["kind"], "category": item["category"],
+                  "text": clip(item["text"], 500), "options": [clip(option, 160) for option in item["options"][:4]],
+                  "recommendation": clip(item["recommendation"], 240)}
+                 for item in state["questions"] if item["answer"] is None]
+    return {"goal": args.goal, "phase": state["phase"], "halted": state["halted"],
+            "runner": running(store, args.goal), "issues": issues, "questions": questions[:5],
+            "more_questions": max(0, len(questions) - 5)}
+
+
+def cmd_report(args, store):
+    contract, state = store.load(args.goal)
+    events = [json.loads(line) for line in (store.dir(args.goal) / "events.jsonl").read_text().splitlines()]
+    started = datetime.fromisoformat(state["approved_at"])
+    return {"goal": args.goal, "title": contract["title"], "outcome": contract["outcome"], "phase": state["phase"],
+            "minutes": round((datetime.fromisoformat(events[-1]["at"]) - started).total_seconds() / 60),
+            "turns": sum(item["kind"] == "turn" for item in events),
+            "user_questions": len(state["questions"]), "halted": state["halted"],
+            "issues": {key: {"phase": item["phase"], "issue": item["number"], "pr": item["pr"],
+                             "merge_sha": item["merge_sha"], "repairs": item["repairs"], "replans": item["replans"],
+                             "criteria": item["criteria"], "reason": item["reason"],
+                             "auto_decisions": [f"{clip(entry['question'], 160)} -> {clip(entry.get('choice', ''), 160)}"
+                                                for entry in item["decisions"][:10]],
+                             "nonblocking": [clip(entry, 200) for entry in item["nonblocking"][:10]],
+                             "rollback": f"git revert -m 1 {item['merge_sha']}"
+                             if item["merge_sha"] and contract["policy"]["merge_method"] == "merge"
+                             else (f"git revert {item['merge_sha']}" if item["merge_sha"] else None)}
+                       for key, item in state["issues"].items()}}
+
+
+def cmd_cleanup(args, store):
+    """Archive this goal's agents and remove worktrees of merged issues. Branches stay for cleanup-branch."""
+    _, state = store.load(args.goal)
+    need(state["phase"] == "done" and not running(store, args.goal), "the goal is still running")
+    removed, kept = [], []
+    agents = paseo_json("ls", "-g", "--label", f"goal={args.goal}")
+    for agent in agents:
+        run(["paseo", "archive", agent["id"]], env=paseo_env(), check=False)
+        if agent.get("workspaceId"):
+            run(["paseo", "workspace", "archive", agent["workspaceId"]], env=paseo_env(), check=False)
+    for key, item in state["issues"].items():
+        if item["phase"] != "merged" or not item["worktree"]:
+            continue
+        result = run(["python3", TASKCTL, "workspace", "remove", "--issue", item["number"]], cwd=store.root,
+                     check=False)
+        (kept if result.returncode else removed).append(item["worktree"])
+    return {"goal": args.goal, "agents_archived": len(agents), "worktrees_removed": removed, "worktrees_kept": kept}
+
+
+def main(argv=None):
+    parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
+    commands = parser.add_subparsers(dest="command", required=True)
+    commands.add_parser("profiles")
+    policy = commands.add_parser("policy", help="show or set this repository's merge policy")
+    policy.add_argument("--merge-deploys", choices=("yes", "no", "unknown"))
+    policy.add_argument("--evidence")
+    policy.add_argument("--merge-method", choices=("merge", "squash", "rebase"))
+    for name in ("--required-checks", "--known-apps", "--known-statuses"):
+        policy.add_argument(name, metavar="A,B")
+    draft = commands.add_parser("draft", help="validate a contract and print its digest")
+    draft.add_argument("--input", default="-")
+    draft.add_argument("--amend", action="store_true")
+    approve = commands.add_parser("approve", help="freeze the draft the user approved")
+    approve.add_argument("goal")
+    approve.add_argument("--digest", required=True)
+    for name in ("start", "resume", "stop", "report", "cleanup"):
+        commands.add_parser(name).add_argument("goal")
+    commands.add_parser("status").add_argument("goal", nargs="?")
+    runner = commands.add_parser("run")
+    runner.add_argument("goal")
+    runner.add_argument("--once", action="store_true")
+    answer = commands.add_parser("answer")
+    answer.add_argument("goal")
+    answer.add_argument("question")
+    answer.add_argument("--text")
+    choice = answer.add_mutually_exclusive_group()
+    choice.add_argument("--allow", action="store_true")
+    choice.add_argument("--deny", action="store_true")
+    args = parser.parse_args(argv)
+    try:
+        result = globals()[f"cmd_{args.command}"](args, Store())
+    except (GoalError, Transient) as exc:
+        print(json.dumps({"ok": False, "error": str(exc)}, ensure_ascii=False), file=sys.stderr)
+        return 2
+    print(json.dumps({"ok": True, **result}, ensure_ascii=False))
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

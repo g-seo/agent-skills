@@ -1,0 +1,7 @@
+interface:
+  display_name: "goal"
+  short_description: "Take a rough goal to verified merged PRs"
+  default_prompt: "Use $goal to investigate this outcome, ask me what matters and run it: "
+
+policy:
+  allow_implicit_invocation: false
