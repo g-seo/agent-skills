@@ -1,5 +1,7 @@
 # Skill selection report
 
+> This report describes the 40-request baseline of 2026-11-17. Four of its skills were later removed; see [CHANGELOG.md](CHANGELOG.md).
+
 Source: https://github.com/g-seo/agent-skills/issues/16. Metric definitions: [METRICS.md](METRICS.md). Raw results: [results/baseline.jsonl](results/baseline.jsonl), summary from `score.py`: [results/baseline-summary.md](results/baseline-summary.md).
 
 ## Summary

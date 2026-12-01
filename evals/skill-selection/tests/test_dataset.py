@@ -47,7 +47,7 @@ class DatasetCheckTests(unittest.TestCase):
 
     def test_template_fails_strict_on_empty_requests(self):
         errors = dataset.check(TEMPLATE, strict=True)
-        self.assertEqual(len(errors), 40)
+        self.assertEqual(len(errors), 32)
         self.assertTrue(all(e.endswith("empty request") for e in errors))
 
     def test_filled_dataset_passes_strict(self):
@@ -63,15 +63,15 @@ class DatasetCheckTests(unittest.TestCase):
 
     def test_split_totals(self):
         splits = [e["split"] for e in TEMPLATE]
-        self.assertEqual((splits.count("tuning"), splits.count("validation")), (24, 16))
+        self.assertEqual((splits.count("tuning"), splits.count("validation")), (19, 13))
 
     def test_missing_entry_fails(self):
-        self.assertErrors(filled()[:-1], "expected 40 entries")
+        self.assertErrors(filled()[:-1], "expected 32 entries")
 
     def test_extra_entry_fails(self):
         entries = filled()
         extra = dict(entries[-1], id="extra")
-        self.assertErrors(entries + [extra], "expected 40 entries")
+        self.assertErrors(entries + [extra], "expected 32 entries")
 
     def test_wrong_category_count_fails(self):
         entries = filled()
@@ -86,7 +86,7 @@ class DatasetCheckTests(unittest.TestCase):
 
     def test_unknown_skill_fails(self):
         entries = filled()
-        entries[0]["expected"] = "work-issue"
+        entries[0]["expected"] = "goal"
         self.assertErrors(entries, "positive needs expected in SKILLS")
 
     def test_unknown_category_and_split_fail(self):

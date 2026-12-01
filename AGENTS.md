@@ -23,11 +23,12 @@
 - `CLAUDE.md` imports this file; edit rules here only.
 
 ## Single and Parallel Execution
-- One issue = one worktree = one implementation session. Manual parallelism means more terminals (Codex CLI, Claude Code, or both), each running a different issue. An explicitly invoked `$work-batch` coordinates separate Paseo sessions and gives each issue one Sol writer in its registered worktree. Its independent reviewer uses a detached checkout. Other skills do not spawn agents or worker processes for other issues.
-- Keep each skill light: `$order-issues` only reports dependency order, `$work-issue` only chains the unit skills for one issue, and unit skills stay usable on their own.
+- One issue = one worktree = one writer. Manual parallelism means more terminals (Codex CLI, Claude Code, or both), each running a different issue.
+- Only an explicitly invoked `$goal` starts agents. Its runner (`skills/goal/scripts/goalctl.py`) gives each issue one worker session and starts separate planner and reviewer sessions from the Paseo agent profiles; models never coordinate, wait for or message other agents. Other skills do not spawn agents.
+- Keep state, waiting, gates and remote writes in the runner, and keep judgment in the briefs under `skills/goal/references/briefs/`. A change to a gate needs a test that fails without it.
+- Unit skills stay usable on their own, outside a goal.
 - Issue-scoped skills resolve their location with `taskctl.py workspace get` instead of the current checkout or branch.
 - Run Git with the target worktree as the working directory and no options before the subcommand (no `git -C`). Call `taskctl.py` by its resolved real path. Codex allowlist rules in `templates/codex/agent-workflow.rules` match exact command prefixes.
-- Issue-scoped skills follow the stage contract in `skills/work-issue/references/stage-contract.md`: they work in the issue worktree and end with a stage result (`done`, `blocked` or `needs-approval`). Check new or changed pipeline stages with `taskctl.py pipeline validate`.
 
 ## Git & Security
 - Update `README.md` when adding, removing, or renaming skills.

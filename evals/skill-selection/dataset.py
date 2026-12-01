@@ -13,24 +13,22 @@ from pathlib import Path
 
 SKILLS = (
     "cleanup-branch", "contribute", "create-pr", "execute-tasks", "init-project",
-    "order-issues", "plan-change", "plan-tasks", "repair-pr", "write-ste",
+    "plan-tasks", "repair-pr", "write-ste",
 )
 NONE = "none"
 CATEGORIES = ("positive", "near", "general", "confusion")
 SPLITS = ("tuning", "validation")
 FIELDS = ("id", "category", "expected", "related", "split", "request", "notes")
 CONFUSION_PAIRS = (
-    frozenset({"plan-change", "plan-tasks"}),
-    frozenset({"plan-change", "contribute"}),
     frozenset({"create-pr", "repair-pr"}),
     frozenset({"plan-tasks", "execute-tasks"}),
 )
-# (category, split) -> required count; totals are 24 tuning and 16 validation.
+# (category, split) -> required count; totals are 19 tuning and 13 validation.
 SPLIT_COUNTS = {
-    ("positive", "tuning"): 10, ("positive", "validation"): 10,
-    ("near", "tuning"): 7, ("near", "validation"): 3,
+    ("positive", "tuning"): 8, ("positive", "validation"): 8,
+    ("near", "tuning"): 6, ("near", "validation"): 2,
     ("general", "tuning"): 4, ("general", "validation"): 2,
-    ("confusion", "tuning"): 3, ("confusion", "validation"): 1,
+    ("confusion", "tuning"): 1, ("confusion", "validation"): 1,
 }
 DEFAULT_PATH = Path(__file__).resolve().parent / "dataset.jsonl"
 
@@ -93,8 +91,8 @@ def check(entries, strict=False):
     if errors:
         return errors
 
-    if len(entries) != 40:
-        errors.append(f"expected 40 entries, got {len(entries)}")
+    if len(entries) != 32:
+        errors.append(f"expected 32 entries, got {len(entries)}")
     got = Counter((e["category"], e["split"]) for e in entries)
     for key, want in SPLIT_COUNTS.items():
         if got[key] != want:
