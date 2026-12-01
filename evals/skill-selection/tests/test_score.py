@@ -55,7 +55,7 @@ class ScoreTests(unittest.TestCase):
         self.assertEqual(ps["work-issue"], {"false_selections": 1, "misses": 0})
         self.assertNotIn("error", ps)
         self.assertNotIn("none", ps)
-        self.assertEqual(len([s for s in ps if s != "work-issue"]), 10)
+        self.assertEqual(len([s for s in ps if s not in ("work-issue", "plan-change")]), 8)
 
     def test_confusion_matrix(self):
         self.assertEqual(self.summary["all"]["confusion"], {

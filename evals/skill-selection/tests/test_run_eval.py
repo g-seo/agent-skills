@@ -18,6 +18,8 @@ import run_eval  # noqa: E402
 
 TWELVE = ["cleanup-branch", "contribute", "create-pr", "execute-tasks", "explain-diff", "init-project",
           "order-issues", "plan-change", "plan-tasks", "repair-pr", "work-issue", "write-ste"]
+REPOSITORY = ["cleanup-branch", "contribute", "create-pr", "execute-tasks", "explain-diff", "goal", "init-project",
+              "plan-tasks", "repair-pr", "write-ste"]
 
 
 def lines(name):
@@ -138,9 +140,9 @@ class PracticeRepoTests(unittest.TestCase):
         after = run_eval.description_hashes(self.skills)
         self.assertEqual([k for k in before if before[k] != after[k]], ["beta"])
 
-    def test_repository_descriptions_include_work_batch(self):
+    def test_repository_descriptions_cover_every_skill(self):
         hashes = run_eval.description_hashes()
-        self.assertEqual(sorted(hashes), sorted([*TWELVE, "work-batch"]))
+        self.assertEqual(sorted(hashes), sorted(REPOSITORY))
         self.assertTrue(all(v.startswith("sha256:") for v in hashes.values()))
 
     def test_read_description_variants(self):

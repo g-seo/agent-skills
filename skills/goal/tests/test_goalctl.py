@@ -1,0 +1,766 @@
+import contextlib
+import importlib.util
+import io
+import json
+import os
+from pathlib import Path
+import shutil
+import subprocess
+import tempfile
+import unittest
+from unittest import mock
+
+
+GOALCTL = Path(__file__).resolve().parents[1] / "scripts" / "goalctl.py"
+FAKE = Path(__file__).resolve().parent / "fake_cli.py"
+
+
+def load(name, path):
+    spec = importlib.util.spec_from_file_location(name, path)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+g, fake = load("goalctl", GOALCTL), load("fake_cli", FAKE)
+REAL_RUN = g.run
+PASS = [{"name": "ci", "status": "COMPLETED", "conclusion": "SUCCESS"}]
+FAIL = [{"name": "ci", "status": "COMPLETED", "conclusion": "FAILURE",
+         "detailsUrl": "https://github.com/o/r/actions/runs/7/job/8"}]
+
+
+def issue(key, depends_on=(), touches=None, criteria=2, **extra):
+    return {"key": key, "title": f"area: {key}", "summary": f"Summary {key}", "number": None,
+            "acceptance": [{"id": f"AC-{index}", "given": f"{key} given {index}", "when": "it runs",
+                            "then": "it works", "check": f"check {index}"} for index in range(1, criteria + 1)],
+            "out_of_scope": ["other"], "depends_on": list(depends_on),
+            "touches": touches or [f"{key.lower()}.txt"], **extra}
+
+
+def contract(*issues, **extra):
+    return {"goal": "demo-goal", "title": "Demo", "outcome": "It works", "repo": "o/r", "base": "main",
+            "decisions": [{"id": "D1", "question": "Which?", "answer": "This", "source": "user"}],
+            "evidence": ["a.txt:1"], "open_questions": [],
+            "permissions": {"issues": True, "push": True, "pr": True, "merge": True, "deploy": False},
+            "issues": list(issues) or [issue("A")], **extra}
+
+
+class Base(unittest.TestCase):
+    def setUp(self):
+        self.tmp = Path(tempfile.mkdtemp()).resolve()
+        self.addCleanup(shutil.rmtree, self.tmp)
+        (self.tmp / "o").mkdir()
+        self.remote = self.tmp / "o" / "r.git"
+        self.git("init", "-q", "--bare", "-b", "main", str(self.remote), cwd=self.tmp)
+        self.repo = self.tmp / "repo"
+        self.git("clone", "-q", str(self.remote), str(self.repo), cwd=self.tmp)
+        (self.repo / "README").write_text("x\n")
+        home = self.tmp / "paseo"
+        home.mkdir()
+        (home / "config.json").write_text(json.dumps({"daemon": {"agentProfiles": [
+            {"name": name, "provider": "p", "model": f"model-{name}", "modeId": "auto", "thinkingOptionId": level}
+            for name, level in (("planner", "high"), ("worker", "medium"), ("reviewer", "high"),
+                                ("re-reviewer", "medium"))]}}))
+        env = {"PASEO_HOME": str(home), "PASEO_AGENT_ID": "lead", "PASEO_WORKSPACE_ID": "w",
+               "GIT_CONFIG_GLOBAL": str(self.tmp / "gitconfig"), "GIT_CONFIG_SYSTEM": "/dev/null"}
+        (self.tmp / "gitconfig").write_text("[user]\nname=t\nemail=t@example.invalid\n[init]\ndefaultBranch=main\n")
+        patcher = mock.patch.dict(os.environ, env)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        self.git("add", "-A")
+        self.git("commit", "-qm", "init")
+        self.git("push", "-q", "origin", "HEAD:main")
+        self.git("remote", "set-head", "origin", "main")
+        self.world = {"agents": [], "lead": [], "issues": [], "prs": [], "merged": [], "calls": [], "script": {},
+                      "files": {}, "checks": {"*": PASS}, "deployments": [], "suites": [["github-actions", 2]],
+                      "remote": str(self.remote)}
+        self.put()
+        self.store = g.Store(self.repo)
+        g.write_json(self.store.base / "goal-policy.json", {
+            **g.DEFAULT_POLICY, "merge_deploys": "no", "evidence": "docs", "required_checks": ["ci"],
+            "settle_seconds": 0})
+        launcher = mock.patch.object(g, "launch", lambda *_: {"runner": "test"})
+        launcher.start()
+        self.addCleanup(launcher.stop)
+        commands = mock.patch.object(g, "run", self.run_command)
+        commands.start()
+        self.addCleanup(commands.stop)
+
+    def run_command(self, args, cwd=None, stdin=None, env=None, check=True):
+        if args[0] not in ("gh", "paseo"):
+            return REAL_RUN(args, cwd=cwd, stdin=stdin, env=env, check=check)
+        code, output, error = fake.call(self.tmp / "world.json", args[0], [str(item) for item in args[1:]], stdin,
+                                        os.environ if env is None else env)
+        if check and code:
+            raise g.Transient(error)
+        return subprocess.CompletedProcess(args, code, output, error)
+
+    def git(self, *args, cwd=None):
+        return subprocess.run(["git", *args], cwd=cwd or self.repo, text=True, capture_output=True,
+                              check=True).stdout.strip()
+
+    def put(self):
+        (self.tmp / "world.json").write_text(json.dumps(self.world))
+
+    def pull(self):
+        self.world = json.loads((self.tmp / "world.json").read_text())
+        return self.world
+
+    def change(self, **fields):
+        self.pull().update(fields)
+        self.put()
+
+    @contextlib.contextmanager
+    def in_repo(self):
+        before = os.getcwd()
+        os.chdir(self.repo)
+        try:
+            yield
+        finally:
+            os.chdir(before)
+
+    def call(self, *args, stdin=None, ok=True):
+        output, errors = io.StringIO(), io.StringIO()
+        with contextlib.redirect_stdout(output), contextlib.redirect_stderr(errors), \
+                mock.patch("sys.stdin", io.StringIO(stdin or "")), self.in_repo():
+            code = g.main(list(args))
+        self.assertEqual(code == 0, ok, errors.getvalue() + output.getvalue())
+        return json.loads(output.getvalue()) if ok else errors.getvalue()
+
+    def begin(self, value, script=None, **world):
+        self.world.update(script=script or {}, **world)
+        self.put()
+        draft = self.call("draft", stdin=json.dumps(value))
+        self.call("approve", "demo-goal", "--digest", draft["digest"])
+
+    def tick(self):
+        """A new runner for every tick: each step must survive a restart."""
+        return g.Runner(self.store, "demo-goal").tick()
+
+    def drive(self, limit=120, until=None):
+        for _ in range(limit):
+            alive = self.tick()
+            if until and until():
+                return
+            if not alive:
+                self.pull()
+                return
+        events = (self.store.dir("demo-goal") / "events.jsonl").read_text().splitlines()
+        self.fail("still running:\n" + "\n".join(events[-6:]))
+
+    def state(self):
+        return g.read_json(self.store.dir("demo-goal") / "state.json")
+
+    def phase(self, key):
+        return self.state()["issues"][key]["phase"]
+
+    def answer(self, *args):
+        self.call("answer", "demo-goal", *args)
+
+    def agents(self, prefix):
+        return [agent for agent in self.pull()["agents"] if agent["labels"]["goal-turn"].startswith(prefix)]
+
+
+class HappyPath(Base):
+    def test_one_issue_is_planned_built_reviewed_and_merged_once(self):
+        self.begin(contract())
+        self.drive()
+        self.assertEqual(self.phase("A"), "merged")
+        self.assertEqual([agent["labels"]["goal-turn"] for agent in self.world["agents"]],
+                         ["plan-1", "impl-1", "review-1"])
+        self.assertEqual([agent["model"] for agent in self.world["agents"]],
+                         ["model-planner", "model-worker", "model-reviewer"])
+        self.assertEqual((len(self.world["issues"]), len(self.world["prs"]), self.world["merged"]), (1, 1, [100]))
+        self.assertIn("Closes #1", self.world["prs"][0]["body"])
+        self.assertEqual(len(self.world["lead"]), 1)
+        self.assertIn("1 merged, 0 stopped", self.world["lead"][0])
+        self.assertIn("a.txt", self.git("ls-tree", "--name-only", "main", cwd=self.remote))
+        lease = self.store.base / "issues" / "1.json"
+        self.assertIsNone(json.loads(lease.read_text())["lease"])
+
+    def test_criteria_are_identical_everywhere_and_the_reviewer_sees_no_plan(self):
+        self.begin(contract())
+        self.drive()
+        text = g.acceptance_text(issue("A"))
+        self.assertIn(text, self.world["issues"][0]["body"])
+        for agent in self.world["agents"]:
+            self.assertIn(text, agent["prompts"][0])
+        review = self.agents("review")[0]["prompts"][0]
+        for secret in ("PLAN-SECRET", "IMPL-SECRET", "a.txt:1"):
+            self.assertNotIn(secret, review)
+
+    def test_agents_get_no_caller_identity_and_no_publishing_credentials(self):
+        self.begin(contract())
+        self.drive()
+        for agent in self.world["agents"]:
+            self.assertIsNone(agent["caller"])
+            self.assertEqual(agent["env"]["RAILWAY_TOKEN"], "disabled")
+            self.assertEqual(agent["env"]["GIT_SSH_COMMAND"], "false")
+            self.assertEqual(list(Path(agent["env"]["GH_CONFIG_DIR"]).iterdir()), [])
+            result = subprocess.run(["git", "push", "origin", "HEAD:refs/heads/x"], cwd=self.repo,
+                                    env={**os.environ, **agent["env"]}, capture_output=True)
+            self.assertNotEqual(result.returncode, 0)
+
+    def test_existing_issue_is_used(self):
+        self.begin(contract(issue("A", number=1)), issues=[{"number": 1, "body": "old", "state": "OPEN"}])
+        self.drive()
+        self.assertNotIn("issue create", self.world["calls"])
+        self.assertEqual(self.phase("A"), "merged")
+
+
+class Scheduling(Base):
+    def test_independent_issues_overlap_in_time_and_a_dependent_starts_from_the_merge(self):
+        self.begin(contract(issue("A"), issue("B"), issue("C", depends_on=["A"])))
+        self.drive(until=lambda: self.phase("A") == self.phase("B") == "implement")
+        self.assertEqual(self.phase("C"), "waiting")
+        self.drive()
+        self.assertEqual({self.phase(key) for key in "ABC"}, {"merged"})
+        merge = next(pr["merge"] for pr in self.world["prs"] if "demo-goal:A" in pr["body"])
+        tree = self.state()["issues"]["C"]["worktree"]
+        self.git("merge-base", "--is-ancestor", merge, "HEAD", cwd=tree)
+
+    def test_shared_paths_run_one_after_another(self):
+        self.begin(contract(issue("A", touches=["src/**"]), issue("B", touches=["src/app.txt"])))
+        for _ in range(60):
+            alive = self.tick()
+            phases = {self.phase("A"), self.phase("B")}
+            self.assertFalse(phases <= g.ACTIVE, phases)
+            if not alive:
+                break
+        self.assertEqual({self.phase("A"), self.phase("B")}, {"merged"})
+
+    def test_overlap_found_by_the_plan_waits_and_is_planned_again(self):
+        self.begin(contract(issue("A"), issue("B")), files={"A": ["shared.txt"], "B": ["shared.txt"]})
+        self.drive()
+        self.assertEqual({self.phase("A"), self.phase("B")}, {"merged"})
+        self.assertEqual(len([agent for agent in self.agents("plan") if agent["labels"]["goal-issue"] == "B"]), 2)
+        self.assertIn("A impl-1\nB impl-1", self.git("show", "main:shared.txt", cwd=self.remote))
+
+    def test_at_most_three_run_at_once(self):
+        self.begin(contract(*[issue(key) for key in "ABCDE"]))
+        self.drive(until=lambda: self.assertLessEqual(
+            sum(item["phase"] in g.ACTIVE for item in self.state()["issues"].values()), g.MAX_PARALLEL))
+        self.assertEqual(len(self.world["merged"]), 5)
+
+
+class Review(Base):
+    BLOCK = {"verdict": "FAIL", "blocking": [{"path": "a.txt", "line": 1, "scenario": "BOOM", "criterion": "AC-2"}],
+             "criteria": [{"id": "AC-1", "status": "pass"}, {"id": "AC-2", "status": "fail"}]}
+
+    def test_failed_review_goes_to_the_same_worker_and_a_new_delta_reviewer(self):
+        self.begin(contract(), {"A/review-1": {"value": self.BLOCK}})
+        self.drive()
+        self.assertEqual(self.phase("A"), "merged")
+        worker, = self.agents("impl")
+        self.assertIn("BOOM", worker["prompts"][1])
+        again, = self.agents("rereview")
+        self.assertEqual((again["model"], again["thinking"]), ("model-re-reviewer", "medium"))
+        prompt = again["prompts"][0]
+        self.assertIn("BOOM", prompt)
+        self.assertIn("- AC-2", prompt)
+        self.assertNotIn("- AC-1", prompt)
+        first = self.agents("review-1")[0]
+        sha = json.loads(first["items"][-1]["text"].split("\n", 1)[1])["sha"]
+        self.assertIn(f"git diff {sha}..", prompt)
+        self.assertNotIn("PLAN-SECRET", prompt)
+
+    def test_failure_without_a_new_commit_is_never_merged(self):
+        self.begin(contract(), {"A/review-1": {"value": self.BLOCK}, "A/impl-2": {"noop": True},
+                                "A/rereview-1": {"value": self.BLOCK}, "A/impl-3": {"noop": True},
+                                "A/rereview-2": {"value": self.BLOCK}, "A/review-2": {"value": self.BLOCK}})
+        self.drive()
+        self.assertEqual(self.phase("A"), "stopped")
+        self.assertEqual(self.world["merged"], [])
+
+    def test_two_repairs_one_new_plan_then_the_chain_stops(self):
+        script = {f"A/{name}": {"value": self.BLOCK} for name in ("review-1", "rereview-1", "rereview-2", "review-2")}
+        self.begin(contract(issue("A"), issue("B", depends_on=["A"]), issue("C")), script)
+        self.drive()
+        self.assertEqual([self.phase(key) for key in "ABC"], ["stopped", "stopped", "merged"])
+        mine = [agent for agent in self.world["agents"] if agent["labels"]["goal-issue"] == "A"]
+        self.assertEqual([agent["labels"]["goal-turn"] for agent in mine],
+                         ["plan-1", "impl-1", "review-1", "rereview-1", "rereview-2", "plan-2", "review-2"])
+        self.assertIn("BOOM", mine[5]["prompts"][0])
+        self.assertEqual(len(mine[1]["prompts"]), 4)
+
+    def test_unverified_or_missing_criterion_blocks(self):
+        for criteria in ([{"id": "AC-1", "status": "pass"}, {"id": "AC-2", "status": "unverified"}],
+                         [{"id": "AC-1", "status": "pass"}]):
+            with self.subTest(criteria=criteria):
+                self.begin_again()
+                self.begin(contract(), {"A/review-1": {"value": {"criteria": criteria}}})
+                self.drive()
+                self.assertEqual(len(self.agents("rereview")), 1)
+                self.assertIn("AC-2 is unverified", self.agents("impl")[0]["prompts"][1])
+
+    def begin_again(self):
+        self.doCleanups()
+        self.setUp()
+
+    def test_review_of_another_commit_is_rejected(self):
+        self.begin(contract(), {"A/review-1": {"value": {"sha": "0" * 40}}})
+        self.drive()
+        self.assertEqual(self.phase("A"), "question")
+        self.assertEqual(self.world["merged"], [])
+
+
+class Gates(Base):
+    def test_ci_failure_is_repaired_with_its_log(self):
+        self.begin(contract(), checks={"*": PASS, "A@1": FAIL})
+        self.drive()
+        self.assertEqual(self.phase("A"), "merged")
+        self.assertIn("FAILED-LOG-TAIL", self.agents("impl")[0]["prompts"][1])
+
+    def test_missing_or_pending_required_check_waits(self):
+        pending = [{"name": "ci", "status": "IN_PROGRESS", "conclusion": ""}]
+        for checks in ([], pending, [{"name": "lint", "status": "COMPLETED", "conclusion": "SUCCESS"}],
+                       [{"name": "ci", "status": "COMPLETED", "conclusion": "SKIPPED"}]):
+            with self.subTest(checks=checks):
+                self.doCleanups()
+                self.setUp()
+                self.begin(contract(), checks={"*": checks})
+                for _ in range(15):
+                    self.assertTrue(self.tick())
+                self.assertEqual(self.phase("A"), "ci")
+                self.assertEqual(self.agents("review"), [])
+
+    def test_cancelled_ci_asks_instead_of_changing_code(self):
+        self.begin(contract(), checks={"*": [{"name": "ci", "status": "COMPLETED", "conclusion": "CANCELLED"}]})
+        self.drive()
+        self.assertEqual(self.phase("A"), "question")
+        self.assertEqual(len(self.agents("impl")[0]["prompts"]), 1)
+
+    def test_ci_that_turns_red_after_review_blocks_the_merge(self):
+        self.begin(contract(), checks={"*": PASS, "A@2": FAIL})
+        self.drive()
+        self.assertEqual(self.phase("A"), "question")
+        self.assertEqual(self.world["merged"], [])
+
+    def test_unknown_merge_policy_asks_first(self):
+        g.write_json(self.store.base / "goal-policy.json", {**g.DEFAULT_POLICY, "settle_seconds": 0})
+        self.begin(contract())
+        self.drive()
+        self.assertEqual((self.phase("A"), self.world["merged"]), ("question", []))
+        self.answer("Q1", "--allow")
+        self.drive()
+        self.assertEqual((self.phase("A"), self.world["merged"]), ("merged", [100]))
+
+    def test_declined_merge_stops_the_chain(self):
+        g.write_json(self.store.base / "goal-policy.json", {**g.DEFAULT_POLICY, "merge_deploys": "yes"})
+        self.begin(contract(issue("A"), issue("B", depends_on=["A"])))
+        self.drive()
+        self.answer("Q1", "--deny")
+        self.drive()
+        self.assertEqual([self.phase("A"), self.phase("B"), self.world["merged"]], ["stopped", "stopped", []])
+
+    def test_retry_of_another_merge_problem_does_not_approve_the_merge(self):
+        g.write_json(self.store.base / "goal-policy.json", {**g.DEFAULT_POLICY, "settle_seconds": 0})
+        self.begin(contract(), checks={"*": PASS, "A@2": FAIL})
+        self.drive()
+        self.assertIsNone(self.state()["questions"][0]["grant"])
+        self.answer("Q1", "--allow")
+        self.drive()
+        self.assertEqual((self.phase("A"), self.world["merged"]), ("question", []))
+        self.assertEqual(self.state()["questions"][1]["grant"], "merge")
+
+    def test_changed_pr_head_is_not_merged(self):
+        self.begin(contract())
+        self.drive(until=lambda: self.phase("A") == "merge")
+        self.pull()["prs"][0]["force_head"] = "f" * 40
+        self.put()
+        self.drive()
+        self.assertEqual((self.phase("A"), self.world["merged"]), ("question", []))
+
+    def test_merge_made_elsewhere_at_an_unreviewed_commit_is_reported(self):
+        self.begin(contract(issue("A"), issue("B", depends_on=["A"])))
+        self.drive(until=lambda: self.phase("A") == "merge")
+        self.pull()["prs"][0].update(state="MERGED", head="f" * 40, merge="e" * 40)
+        self.put()
+        self.drive()
+        self.assertEqual([self.phase("A"), self.phase("B")], ["question", "waiting"])
+
+    def test_next_merge_waits_for_the_deployment_check_of_the_previous_one(self):
+        policy = g.read_json(self.store.base / "goal-policy.json")
+        g.write_json(self.store.base / "goal-policy.json", {**policy, "settle_seconds": 900})
+        self.begin(contract(issue("A"), issue("B")))
+        for _ in range(20):
+            self.assertTrue(self.tick())
+        self.assertEqual({self.phase("A"), self.phase("B")}, {"verify", "merge"})
+        self.assertEqual(len(self.pull()["merged"]), 1)
+
+    def test_deployment_trace_pauses_the_remaining_merges(self):
+        for traces in ({"deployments": [{"environment": "production"}]}, {"suites": [["railway-app", 1]]}):
+            for choice, expected in (("--allow", "merged"), ("--deny", "stopped")):
+                with self.subTest(traces=traces, choice=choice):
+                    self.doCleanups()
+                    self.setUp()
+                    self.begin(contract(issue("A"), issue("B", depends_on=["A"])), **traces)
+                    self.drive()
+                    self.assertEqual([self.phase("A"), self.phase("B")], ["merged", "waiting"])
+                    self.assertTrue(self.state()["halted"])
+                    self.change(deployments=[], suites=[])
+                    self.answer("Q1", choice)
+                    self.drive()
+                    self.assertEqual(self.phase("B"), expected)
+
+    def test_app_suite_without_check_runs_is_not_a_deployment(self):
+        self.begin(contract(), suites=[["github-actions", 2], ["railway-app", 0]])
+        self.drive()
+        self.assertIsNone(self.state()["halted"])
+
+
+class Decisions(Base):
+    CRITICAL = {"category": "privacy_legal", "question": "Store the address?", "options": ["yes", "no"],
+                "recommendation": "no"}
+
+    def test_critical_decision_pauses_only_its_issue_and_the_answer_reaches_everyone(self):
+        self.begin(contract(issue("A"), issue("B")), {"A/plan-1": {"value": {"decisions": [self.CRITICAL]}}})
+        self.drive()
+        self.assertEqual([self.phase("A"), self.phase("B")], ["question", "merged"])
+        self.assertIn("Store the address?", self.world["lead"][0])
+        self.answer("Q1", "--text", "never store it")
+        self.drive()
+        self.assertEqual(self.phase("A"), "merged")
+        for agent in self.world["agents"]:
+            if agent["labels"]["goal-issue"] == "A" and agent["labels"]["goal-turn"] != "plan-1":
+                self.assertIn("never store it", agent["prompts"][0])
+
+    def test_ordinary_decision_is_logged_for_the_report(self):
+        normal = {"category": "normal", "question": "Cache?", "choice": "no cache"}
+        self.begin(contract(), {"A/plan-1": {"value": {"decisions": [normal]}}})
+        self.drive()
+        self.assertEqual(self.call("report", "demo-goal")["issues"]["A"]["auto_decisions"], ["Cache? -> no cache"])
+        self.assertEqual(self.state()["questions"], [])
+
+    def test_contradiction_asks_the_user(self):
+        self.begin(contract(), {"A/plan-1": {"value": {"contradictions": ["AC-1 is impossible"]}}})
+        self.drive()
+        self.assertEqual(self.state()["questions"][0]["category"], "contract_change")
+        self.assertEqual(self.agents("impl"), [])
+
+    def test_blocked_worker_consults_the_planner_first(self):
+        blocked = {"status": "blocked", "question": {"category": "normal", "question": "Which helper?"}}
+        self.begin(contract(), {"A/impl-1": {"noop": True, "value": blocked}})
+        self.drive()
+        self.assertEqual(self.phase("A"), "merged")
+        self.assertIn("Which helper?", self.agents("plan-2")[0]["prompts"][0])
+        self.assertEqual(len(self.agents("impl")), 1)
+        self.assertEqual(self.state()["questions"], [])
+
+    def test_reviewer_critical_decision_is_asked_before_merge(self):
+        self.begin(contract(), {"A/review-1": {"value": {"decisions": [self.CRITICAL]}}})
+        self.drive()
+        self.assertEqual((self.phase("A"), self.world["merged"]), ("question", []))
+        self.answer("Q1", "--text", "fine")
+        self.drive()
+        self.assertEqual(self.phase("A"), "merged")
+
+
+class Workers(Base):
+    def test_bad_reply_is_nudged_then_gated(self):
+        self.begin(contract(), {"A/plan-1/0": {"text": "I think..."}})
+        self.drive()
+        self.assertEqual(self.phase("A"), "merged")
+        self.doCleanups()
+        self.setUp()
+        self.begin(contract(), {"A/plan-1": {"text": "no"}})
+        self.drive()
+        self.assertEqual(self.phase("A"), "question")
+        self.assertEqual(len(self.agents("plan")[0]["prompts"]), 1 + g.MAX_NUDGES)
+        self.answer("Q1", "--allow")
+        self.drive()
+        self.assertEqual(self.phase("A"), "merged")
+
+    def test_wrong_location_or_dirty_tree_is_rejected(self):
+        for act in ({"value": {"cwd": "/tmp"}}, {"value": {"start_sha": "0" * 40}},
+                    {"value": {"head_sha": "0" * 40}}, {"dirty": True}, {"leftover": True}, {"noop": True}):
+            with self.subTest(act=act):
+                self.doCleanups()
+                self.setUp()
+                self.begin(contract(), {"A/impl-1": act})
+                self.drive()
+                self.assertEqual((self.phase("A"), self.world["prs"]), ("question", []))
+
+    def test_planner_must_not_change_the_worktree(self):
+        self.begin(contract(), {"A/plan-1": {"leftover": True}})
+        self.drive()
+        self.assertEqual((self.phase("A"), self.agents("impl")), ("question", []))
+
+    def test_session_started_in_another_directory_is_archived(self):
+        self.begin(contract(), wrong_cwd="/tmp")
+        self.drive()
+        self.assertEqual(self.phase("A"), "question")
+        self.assertTrue(self.world["agents"][0]["archived"])
+
+    def test_running_agent_is_not_replaced(self):
+        self.begin(contract(), hold=True)
+        for _ in range(10):
+            self.assertTrue(self.tick())
+        self.assertEqual(len(self.pull()["agents"]), 1)
+
+    def test_pending_permission_is_reported_once(self):
+        self.begin(contract(), hold=True, permissions=[{"id": "p"}])
+        for _ in range(8):
+            self.tick()
+        self.assertEqual(len(self.pull()["lead"]), 1)
+        self.assertIn("permission", self.world["lead"][0])
+
+
+class Recovery(Base):
+    def crash(self, target, name):
+        """Run `target.name` for real, then die before the runner can save the result."""
+        original = getattr(target, name)
+
+        def wrapper(*args, **kwargs):
+            original(*args, **kwargs)
+            raise KeyboardInterrupt
+        return mock.patch.object(target, name, wrapper)
+
+    def test_crash_after_each_remote_write_repeats_nothing(self):
+        real = g.Runner.gh
+        for command in (("issue", "create"), ("pr", "create"), ("pr", "merge")):
+            with self.subTest(command=command):
+                self.doCleanups()
+                self.setUp()
+                self.begin(contract())
+                crashed = []
+
+                def once(runner, *args, stdin=None):
+                    result = real(runner, *args, stdin=stdin)
+                    if args[:2] == command and not crashed:
+                        crashed.append(args)
+                        raise KeyboardInterrupt
+                    return result
+                with mock.patch.object(g.Runner, "gh", once):
+                    with self.assertRaises(KeyboardInterrupt):
+                        self.drive()
+                    self.drive()
+                self.assertEqual(self.phase("A"), "merged")
+                self.assertEqual((len(self.world["issues"]), len(self.world["prs"]), self.world["merged"]),
+                                 (1, 1, [100]))
+
+    def test_crash_after_agent_start_adopts_the_running_agent(self):
+        self.begin(contract())
+        with self.crash(g, "agent_start"), self.assertRaises(KeyboardInterrupt):
+            self.drive()
+        self.drive()
+        self.assertEqual([agent["labels"]["goal-turn"] for agent in self.world["agents"]],
+                         ["plan-1", "impl-1", "review-1"])
+
+    def test_crash_after_repair_message_does_not_send_it_twice(self):
+        self.begin(contract(), {"A/review-1": {"value": Review.BLOCK}})
+        real, crashed = g.out, []
+
+        def once(args, **kwargs):
+            result = real(args, **kwargs)
+            if args[:2] == ["paseo", "send"] and not crashed:
+                crashed.append(args)
+                raise KeyboardInterrupt
+            return result
+        with mock.patch.object(g, "out", once):
+            with self.assertRaises(KeyboardInterrupt):
+                self.drive()
+            self.drive()
+        self.assertEqual(self.phase("A"), "merged")
+        self.assertEqual(len(self.agents("impl")[0]["prompts"]), 2)
+
+    def test_archived_worker_is_replaced_for_a_repair(self):
+        self.begin(contract(), {"A/review-1": {"value": Review.BLOCK}})
+        self.drive(until=lambda: self.phase("A") == "review")
+        next(agent for agent in self.pull()["agents"] if agent["labels"]["goal-turn"] == "impl-1")["archived"] = True
+        self.put()
+        self.drive()
+        self.assertEqual(self.phase("A"), "merged")
+        self.assertEqual([agent["labels"]["goal-turn"] for agent in self.agents("impl")], ["impl-1", "impl-2"])
+
+    def test_network_errors_back_off_and_recover(self):
+        self.begin(contract(), fail=["gh issue"])
+        self.assertTrue(self.tick())
+        self.assertTrue(self.tick())
+        item = self.state()["issues"]["A"]
+        self.assertEqual((item["phase"], item["errors"]), ("setup", 1))
+        self.assertTrue(item["retry_at"])
+        self.change(fail=[])
+        with mock.patch.object(g.time, "time", lambda: item["retry_at"] + 1):
+            self.tick()
+        self.assertEqual(self.phase("A"), "plan")
+
+    def test_lead_messages_wait_until_it_is_reachable(self):
+        self.begin(contract(), lead_down=True)
+        self.drive()
+        self.assertEqual(len(self.state()["outbox"]), 1)
+        self.change(lead_down=False)
+        self.tick()
+        self.assertEqual((len(self.pull()["lead"]), self.state()["outbox"]), (1, []))
+
+    def test_changed_contract_file_stops_the_runner(self):
+        self.begin(contract())
+        path = self.store.dir("demo-goal") / "contract.json"
+        value = g.read_json(path)
+        value["issues"][0]["acceptance"][0]["then"] = "less"
+        g.write_json(path, value)
+        with self.assertRaises(g.GoalError):
+            self.tick()
+        self.assertIn("no longer matches", self.call("run", "demo-goal", "--once")["error"])
+        self.assertEqual(self.pull()["agents"], [])
+
+    def test_second_runner_is_refused(self):
+        self.begin(contract())
+        with g.lock(self.store.dir("demo-goal") / "runner.lock"):
+            self.assertTrue(g.running(self.store, "demo-goal"))
+            self.assertIn("another runner", self.call("run", "demo-goal", "--once")["error"])
+        self.assertFalse(g.running(self.store, "demo-goal"))
+
+
+class BaseChanges(Base):
+    def push_main(self, name, content):
+        with tempfile.TemporaryDirectory() as folder:
+            self.git("clone", "-q", str(self.remote), folder, cwd=self.tmp)
+            (Path(folder) / name).write_text(content)
+            self.git("add", "-A", cwd=folder)
+            self.git("commit", "-qm", f"main {name}", cwd=folder)
+            self.git("push", "-q", "origin", "main", cwd=folder)
+
+    def test_unrelated_base_change_does_not_repeat_the_review(self):
+        self.begin(contract())
+        self.drive(until=lambda: self.phase("A") == "merge")
+        self.push_main("other.txt", "x\n")
+        self.drive()
+        self.assertEqual(self.phase("A"), "merged")
+        self.assertEqual(self.agents("rereview"), [])
+
+    def test_conflicting_base_change_goes_back_to_the_worker_and_is_reviewed_again(self):
+        self.begin(contract(), {"A/impl-2": {"noop": True}})
+        self.drive(until=lambda: self.phase("A") == "merge")
+        self.push_main("a.txt", "main wins\n")
+        original = g.Runner.repair
+
+        def resolve(runner, key, item, findings, counted=True):
+            # Stand in for the worker's conflict resolution.
+            self.assertFalse(counted)
+            subprocess.run(["git", "merge", "-q", "-X", "ours", "--no-edit", "origin/main"], cwd=item["worktree"],
+                           check=True, capture_output=True)
+            item["sha"] = runner.head(item)
+            original(runner, key, item, findings, counted)
+        with mock.patch.object(g.Runner, "repair", resolve):
+            self.drive()
+        self.assertEqual(self.phase("A"), "merged")
+        self.assertEqual(self.state()["issues"]["A"]["repairs"], 0)
+        prompt = self.agents("rereview")[0]["prompts"][0]
+        self.assertIn("- AC-1", prompt)
+
+    def test_clean_merge_of_the_same_file_is_verified_again(self):
+        self.push_main("a.txt", "".join(f"{line}\n" for line in range(30)))
+        self.begin(contract())
+        self.drive(until=lambda: self.phase("A") == "merge")
+        self.push_main("a.txt", "top\n" + "".join(f"{line}\n" for line in range(1, 30)))
+        self.drive()
+        self.assertEqual(self.phase("A"), "merged")
+        self.assertEqual(len(self.agents("rereview")), 1)
+        self.assertTrue(self.git("show", "main:a.txt", cwd=self.remote).startswith("top\n"))
+
+
+class Amendments(Base):
+    def amend(self, value):
+        draft = self.call("draft", "--amend", stdin=json.dumps(value))
+        self.call("approve", "demo-goal", "--digest", draft["digest"])
+
+    def test_changed_issue_is_replanned_without_a_second_writer(self):
+        self.begin(contract(), hold=True)
+        for _ in range(5):
+            self.tick()
+        self.change(hold=False)
+        changed = contract()
+        changed["issues"][0]["acceptance"][0]["then"] = "it works better"
+        self.amend(changed)
+        self.drive()
+        self.assertEqual(self.phase("A"), "merged")
+        self.assertTrue(self.agents("plan-1")[0]["archived"])
+        self.assertIn("it works better", self.agents("review")[0]["prompts"][0])
+
+    def test_amendment_can_revive_a_stopped_issue_and_cannot_change_a_merged_one(self):
+        self.begin(contract(issue("A"), issue("B")), {"B/plan-1": {"value": {"contradictions": ["no"]}}})
+        self.drive()
+        self.assertEqual([self.phase("A"), self.phase("B")], ["merged", "question"])
+        changed = contract(issue("A", criteria=1), issue("B"))
+        self.amend(changed)
+        self.tick()
+        self.assertEqual(self.phase("B"), "question")
+        self.assertIn("rejected", self.pull()["lead"][-1])
+        self.amend(contract(issue("A"), issue("B", criteria=1)))
+        self.drive()
+        self.assertEqual(self.phase("B"), "merged")
+
+    def test_approval_needs_the_shown_digest(self):
+        self.call("draft", stdin=json.dumps(contract()))
+        self.assertIn("changed after", self.call("approve", "demo-goal", "--digest", "sha256:0", ok=False))
+
+
+class Contracts(Base):
+    def test_invalid_contracts_are_refused(self):
+        bad = [dict(open_questions=["?"]), dict(issues=[]), dict(goal="Bad Goal"), dict(extra=1),
+               dict(issues=[issue("A", depends_on=["B"]), issue("B", depends_on=["A"])]),
+               dict(issues=[issue("A", depends_on=["Z"])]), dict(issues=[issue("A"), issue("A")]),
+               dict(issues=[{**issue("A"), "acceptance": []}]), dict(issues=[{**issue("A"), "touches": []}]),
+               dict(decisions=[{"id": "D", "question": "q", "answer": "", "source": "user"}])]
+        grants = contract()["permissions"]
+        bad += [dict(permissions={**grants, "deploy": True}), dict(permissions={**grants, "push": False}),
+                dict(permissions={"merge": True})]
+        for change in bad:
+            with self.subTest(change=change):
+                self.call("draft", stdin=json.dumps({**contract(), **change}), ok=False)
+
+    def test_other_repository_and_missing_profile_are_refused(self):
+        self.assertIn("origin is not", self.call("draft", stdin=json.dumps(contract(repo="x/y")), ok=False))
+        path = Path(os.environ["PASEO_HOME"]) / "config.json"
+        config = g.read_json(path)
+        config["daemon"]["agentProfiles"].pop()
+        g.write_json(path, config)
+        self.assertIn("re-reviewer", self.call("draft", stdin=json.dumps(contract()), ok=False))
+
+    def test_policy_needs_evidence_for_no_deploy(self):
+        (self.store.base / "goal-policy.json").unlink()
+        self.assertIn("evidence", self.call("policy", "--merge-deploys", "no", ok=False))
+        self.call("policy", "--merge-deploys", "no", "--evidence", "docs/deploy.md", "--required-checks", "a,b")
+        self.assertEqual(self.call("policy")["policy"]["required_checks"], ["a", "b"])
+
+    def test_briefs_render_every_field(self):
+        for path in g.BRIEFS.glob("*.md"):
+            with self.assertRaises(g.GoalError):
+                g.render_brief(path.stem)
+
+    def test_json_extraction(self):
+        text = 'x {"a": 1} ```json\n{"a": {"b": "}"}, "c": 2}\n``` tail'
+        self.assertEqual(g.last_object(text, {"a", "c"}), {"a": {"b": "}"}, "c": 2})
+        self.assertIsNone(g.last_object("none {", {"a"}))
+
+
+class Output(Base):
+    def test_outputs_stay_small(self):
+        value = contract(*[issue(f"K{index}") for index in range(8)])
+        self.begin(value)
+        state = self.state()
+        for item in state["issues"].values():
+            item.update(phase="question", reason="r" * 5000, number=1, pr=2, worktree="/w" * 400)
+        state["questions"] = [{"id": f"Q{index}", "issue": "K1", "kind": "decision", "category": "normal",
+                               "text": "t" * 5000, "options": ["o" * 900] * 9, "recommendation": "r" * 5000,
+                               "resume": "plan", "grant": None, "answer": None} for index in range(40)]
+        g.write_json(self.store.dir("demo-goal") / "state.json", state)
+        result = self.call("status", "demo-goal")
+        self.assertLess(len(json.dumps(result)), 12000)
+        self.assertEqual(result["more_questions"], 35)
+        self.assertLess(len(json.dumps(self.call("draft", "--amend", stdin=json.dumps(value)))), 400)
+
+    def test_report_and_cleanup(self):
+        self.begin(contract())
+        self.drive()
+        report = self.call("report", "demo-goal")
+        self.assertTrue(report["issues"]["A"]["rollback"].startswith("git revert -m 1 "))
+        result = self.call("cleanup", "demo-goal")
+        self.assertEqual((result["agents_archived"], len(result["worktrees_removed"])), (3, 1))
+        self.assertTrue(all(agent["archived"] for agent in self.pull()["agents"]))
+        self.assertEqual(self.git("worktree", "list").count("\n"), 0)
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -1,0 +1,43 @@
+# Implement issue {{key}} (#{{number}}) of {{repo}}
+
+Your first command must be `pwd && git rev-parse HEAD && git rev-parse --abbrev-ref HEAD`. Expect `{{cwd}}`, `{{sha}}` and `{{branch}}`. If one differs, stop and report `blocked`.
+
+You are the only writer in this worktree. Do not push, open or edit PRs or issues, merge, deploy, change remotes, or start other agents. The runner publishes. Network access and credentials are limited on purpose; do not work around a refusal.
+
+## Goal
+{{outcome}}
+
+## Issue: {{title}}
+{{summary}}
+
+## Acceptance criteria (frozen)
+{{acceptance}}
+
+## Decisions (frozen)
+{{decisions}}
+
+## Out of scope
+{{out_of_scope}}
+
+## Plan
+{{plan}}
+
+## Notes
+{{notes}}
+
+## Open findings from earlier attempts
+{{findings}}
+
+## Work
+1. Follow the plan and the repository instructions. Do not weaken, reword or skip a criterion or decision.
+2. Add or change tests that fail without the change. Run each criterion's check and the targeted tests.
+3. Check the real behavior once (run the program, endpoint or page). If that is impossible here, give the specific reason.
+4. Review your own diff, then commit only the intended files in small commits. Leave the worktree clean.
+
+Decide ordinary details yourself and record them with category `normal` and a `choice`. Report `blocked` with a `question` when the plan cannot work or a decision is `data_loss`, `security`, `privacy_legal`, `cost`, `compatibility` or `contract_change`. Before you report `blocked`, commit or revert your edits.
+
+`start_sha` is the HEAD you were assigned. `head_sha` is the final HEAD. Reply with exactly one JSON object and nothing else:
+
+{"status": "done", "cwd": "", "start_sha": "", "head_sha": "", "summary": "what changed and why, in English", "tests": ["command: result"], "real_check": "", "decisions": [{"category": "normal", "question": "", "choice": "", "options": [], "recommendation": ""}], "question": null}
+
+For `blocked`, set `question` to one object like those in `decisions`.

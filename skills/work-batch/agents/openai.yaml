@@ -1,7 +1,0 @@
-interface:
-  display_name: "work-batch"
-  short_description: "Coordinate a Paseo batch from goal to verified merge"
-  default_prompt: "Use $work-batch in Neon to investigate this outcome and coordinate the approved batch: "
-
-policy:
-  allow_implicit_invocation: false

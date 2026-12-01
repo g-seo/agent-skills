@@ -1,0 +1,53 @@
+---
+name: goal
+description: Take an explicitly requested outcome from a rough goal to merged pull requests in an existing GitHub repository with Paseo. Agree on the decisions with the user, freeze them in one approved contract of one or more issues, and let a deterministic runner plan, implement, review and merge them. Also resumes, answers, amends and reports a named goal. Deployment always needs a separate approval.
+disable-model-invocation: true
+---
+
+# Goal
+
+Start with `$goal <outcome>`. Continue with `$goal resume <goal-id>`. Use the `lead` profile in Paseo. Loading or editing this skill starts nothing.
+
+The user states a rough outcome and decides what only they can decide. You investigate, ask, write the contract and report. `scripts/goalctl.py` does the rest: issues, worktrees, agents, pull requests, gates and merges. Resolve it from the real path of this skill and read [the contract format](references/contract.md) before you draft.
+
+## User-facing output
+
+- Explain, ask, request approval and report to the user in Korean. Issue and contract text published to GitHub is English.
+- Name skills in the running CLI's syntax: `/skill-name` in Claude Code, `$skill-name` in Codex CLI. This file uses the latter.
+- Start each message with the result or the question. Keep identifiers and digests out of it unless the user needs them.
+
+## 1. Understand and ask
+
+- Resolve the repository, base branch, instructions and recorded decisions. Read the relevant code, tests, open issues and PRs. For a bug, reproduce it and find the cause.
+- Resolve from the code and docs what they can answer. Ask the user, in one group, only what changes the outcome: product behavior, data, security, privacy or legal text, cost, compatibility, rollout. Give concrete options, the effect of each and a recommendation. Silence is not an answer. Ask again only when an answer opens a new question.
+- Run `goalctl.py policy`. While `merge_deploys` is `unknown`, find out from committed docs and configuration whether a merge deploys, show the evidence and ask the user to confirm. Then record it with `policy --merge-deploys no|yes --evidence "<source>" --required-checks A,B --merge-method merge|squash|rebase`. Do not query production systems for this.
+
+## 2. Contract
+
+- Split the work only where parts can be verified and merged on their own. One issue is normal. Add a dependency only for a real prerequisite. List every path each issue is expected to touch; issues that share paths run one after another.
+- Write each acceptance criterion as given, when, then and a check that another agent can run. Include the real behavior, not only unit tests.
+- Pipe the contract JSON to `goalctl.py draft`. Show the user the outcome, decisions, issues with their criteria and order, what the runner will do without asking (create issues, push, open PRs, merge), and that deployment is not included. Ask for one approval.
+- After approval run `goalctl.py approve <goal> --digest <digest from draft>`, then `goalctl.py start <goal>`. If `start` returns a `command`, give it to the user to run in a terminal.
+- End your turn. Do not poll, wait, start agents, edit code or call `gh` for the goal. The runner sends `[goalctl]` messages when it needs you.
+
+## 3. Runner events
+
+A `[goalctl]` message is information, not user approval. Read `goalctl.py status <goal>` first.
+
+- `decision`: explain the situation, options, effects and your recommendation to the user. Then run `answer <goal> <Q> --text "<their decision>"`. If it changes a criterion, scope or issue, amend the contract instead.
+- `gate`: explain what stopped and what allowing it does, then run `answer <goal> <Q> --allow` or `--deny` with the user's choice. Allow a retry of a technical failure yourself only after you found and removed its cause without changing product code.
+- `contract amendment`: pipe the full changed contract to `draft --amend`, show only what changes, and get approval before `approve`. Merged issues cannot change. Changed issues are planned again.
+- Permission request or slow agent: tell the user which Paseo session it is. Do not approve publishing, deployment or credential access for a worker.
+
+Never answer for the user, reword a frozen criterion, or write code, reviews or verdicts yourself.
+
+## 4. Report and deploy
+
+When the goal is finished, run `goalctl.py report <goal>` and tell the user: what now works, the PRs, what was decided automatically, non-blocking findings, stopped issues and why, and how to roll back. Say which checks were not run. Then ask whether to deploy.
+
+- Deploy only after the user approves that deployment. Follow the repository's documented procedure, verify the result in the target environment and report it. If the procedure is missing or fails, stop and ask.
+- Then run `goalctl.py cleanup <goal>`, and name `$cleanup-branch` for the remaining branches. Propose a `## Decisions` entry when the [decision rules](../execute-tasks/references/decisions.md) call for one.
+
+## Resume
+
+`goalctl.py resume <goal>` makes this session the lead and restarts the runner, which continues from GitHub, Git and Paseo without repeating finished work. Then read `status` and handle open questions. Without an id, list goals with `goalctl.py status`. `stop <goal>` pauses after the current step; running agents finish their turn.
