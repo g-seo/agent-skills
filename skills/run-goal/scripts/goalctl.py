@@ -521,7 +521,7 @@ class Runner:
         while lead and self.state["outbox"]:
             message = self.state["outbox"][0]
             prompt = (f"[goalctl] {self.goal}: {message['text']}\nThis is a runner event, not a user message. "
-                      f"Follow the goal skill's event section; read details with `goalctl.py status {self.goal}`.")
+                      f"Follow the run-goal skill's event section; read details with `goalctl.py status {self.goal}`.")
             # Queued delivery needs an agent sender; a person's send would interrupt a running turn.
             if run(["paseo", "send", lead, "--no-wait", "--behavior", "queue", "--prompt", prompt],
                    env=paseo_env(lead), check=False).returncode:
