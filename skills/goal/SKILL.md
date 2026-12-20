@@ -20,22 +20,23 @@ The user states a rough outcome and decides what only they can decide. You inves
 
 - Resolve the repository, base branch, instructions and recorded decisions. Read the relevant code, tests, open issues and PRs. For a bug, reproduce it and find the cause.
 - Resolve from the code and docs what they can answer. Ask the user, in one group, only what changes the outcome: product behavior, data, security, privacy or legal text, cost, compatibility, rollout. Give concrete options, the effect of each and a recommendation. Silence is not an answer. Ask again only when an answer opens a new question.
-- Run `goalctl.py policy`. While `merge_deploys` is `unknown`, find out from committed docs and configuration whether a merge deploys, show the evidence and ask the user to confirm. Then record it with `policy --merge-deploys no|yes --evidence "<source>" --required-checks A,B --merge-method merge|squash|rebase`. Do not query production systems for this.
+- Run `goalctl.py policy`. While `merge_deploys` is `unknown`, find out from committed docs and configuration whether a merge deploys, show the evidence and ask the user to confirm. Then record it with `policy --merge-deploys no|yes --evidence "<source>" --required-checks A,B --merge-method merge|squash|rebase`. Do not query production systems for this. Take the required checks from branch protection and the CI workflows; without one, every merge asks the user.
 
 ## 2. Contract
 
-- Split the work only where parts can be verified and merged on their own. One issue is normal. Add a dependency only for a real prerequisite. List every path each issue is expected to touch; issues that share paths run one after another.
-- Write each acceptance criterion as given, when, then and a check that another agent can run. Include the real behavior, not only unit tests.
-- Pipe the contract JSON to `goalctl.py draft`. Show the user the outcome, decisions, issues with their criteria and order, what the runner will do without asking (create issues, push, open PRs, merge), and that deployment is not included. Ask for one approval.
+- Split the work only where parts can be verified and merged on their own. One issue is normal. Add a dependency only for a real prerequisite. List every path each issue is expected to touch; issues that share paths run one after another. Name CI configuration and migration or schema paths on their own, such as `db/migrations/**`: the runner asks before it merges one that only a broader pattern covers.
+- Write each acceptance criterion as given, when, then and a check that another agent can run. Include the real behavior, not only unit tests. With several issues, also write goal-level `acceptance` that proves the outcome on the merged result.
+- Pipe the contract JSON to `goalctl.py draft`, then run `goalctl.py critique <goal>`: another model looks for what would make the agents build the wrong thing. Run it again while it reports `running`. Check each finding against the code. Correct the contract, add the missing decisions to your questions for the user, and draft again. One critique is enough unless the corrections change the approach.
+- Show the user any `warnings`, critique findings that you rejected and why, the outcome, decisions, issues with their criteria and order, what the runner will do without asking (create issues, push, open PRs, merge), and that deployment is not included. Ask for one approval.
 - After approval run `goalctl.py approve <goal> --digest <digest from draft>`, then `goalctl.py start <goal>`. If `start` returns a `command`, give it to the user to run in a terminal.
-- End your turn. Do not poll, wait, start agents, edit code or call `gh` for the goal. The runner sends `[goalctl]` messages when it needs you.
+- After `start`, end your turn. Do not poll, wait, start agents, edit code or call `gh` for the goal. The runner sends `[goalctl]` messages when it needs you.
 
 ## 3. Runner events
 
 A `[goalctl]` message is information, not user approval. Read `goalctl.py status <goal>` first.
 
 - `decision`: explain the situation, options, effects and your recommendation to the user. Then run `answer <goal> <Q> --text "<their decision>"`. If it changes a criterion, scope or issue, amend the contract instead.
-- `gate`: explain what stopped and what allowing it does, then run `answer <goal> <Q> --allow` or `--deny` with the user's choice. Allow a retry of a technical failure yourself only after you found and removed its cause without changing product code.
+- `gate`: explain what stopped and what allowing it does. When the base branch is red, find out first whether this merge broke it, and give the evidence. Allowing continues on the red base; a fix needs its own issue in an amended contract. Then run `answer <goal> <Q> --allow` or `--deny` with the user's choice. Allow a retry of a technical failure yourself only after you found and removed its cause without changing product code.
 - `contract amendment`: pipe the full changed contract to `draft --amend`, show only what changes, and get approval before `approve`. Merged issues cannot change. Changed issues are planned again.
 - Permission request or slow agent: tell the user which Paseo session it is. Do not approve publishing, deployment or credential access for a worker.
 
@@ -43,7 +44,7 @@ Never answer for the user, reword a frozen criterion, or write code, reviews or 
 
 ## 4. Report and deploy
 
-When the goal is finished, run `goalctl.py report <goal>` and tell the user: what now works, the PRs, what was decided automatically, non-blocking findings, stopped issues and why, and how to roll back. Say which checks were not run. Then ask whether to deploy.
+When the goal is finished, run `goalctl.py report <goal>` and tell the user: whether the goal check passed and what it ran, what now works, the PRs, what was decided automatically, non-blocking findings, stopped issues and why, and how to roll back. Say which checks were not run, including a `base_ci` that is not `pass`. Then ask whether to deploy. If `goal_check` is anything but `pass` or `not needed`, the goal is not proven: say what failed, propose an amended contract with a fixing issue, and do not offer deployment. The check runs again after an approved amendment.
 
 - Deploy only after the user approves that deployment. Follow the repository's documented procedure, verify the result in the target environment and report it. If the procedure is missing or fails, stop and ask.
 - Then run `goalctl.py cleanup <goal>`, and name `$cleanup-branch` for the remaining branches. Propose a `## Decisions` entry when the [decision rules](../execute-tasks/references/decisions.md) call for one.

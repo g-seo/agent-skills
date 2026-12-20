@@ -36,9 +36,14 @@ def reply(world, agent, prompt):
     if role == "plan":
         value = {"summary": f"PLAN-SECRET-{key}", "files": world["files"].get(key, [f"{key.lower()}.txt"]),
                  "steps": ["edit"], "verify": ["true"], "decisions": [], "contradictions": []}
+    elif role == "critique":
+        value = {"missing_decisions": [], "weak_criteria": [], "contradictions": []}
     elif role == "impl":
         if not act.get("noop"):
             name = act.get("file", world["files"].get(key, [f"{key.lower()}.txt"])[0])
+            (Path(cwd) / name).parent.mkdir(parents=True, exist_ok=True)
+            if act.get("delete"):
+                git("rm", "-q", act["delete"], cwd=cwd)
             with open(Path(cwd) / name, "a", encoding="utf-8") as stream:
                 stream.write(act.get("content", f"{key} {role}-{count}\n"))
             if not act.get("dirty"):
@@ -48,12 +53,15 @@ def reply(world, agent, prompt):
                  "summary": "IMPL-SECRET", "tests": ["true: ok"], "real_check": "ran it", "decisions": [],
                  "question": None}
     else:
-        section = prompt.split("## Acceptance criteria", 1)[1].split("## Decisions", 1)[0]
-        ids = re.findall(r"^- (AC-\w+)$", section, re.MULTILINE)
+        brief = next(text for text in reversed(agent["prompts"]) if "## Acceptance criteria" in text)
+        section = brief.split("## Acceptance criteria", 1)[1].split("## Decisions", 1)[0]
+        ids = re.findall(r"^- ((?:AC|RISK|GOAL)-\w+)$", section, re.MULTILINE)
         value = {"sha": head, "verdict": "PASS",
                  "criteria": [{"id": ident, "status": "pass", "evidence": "ran"} for ident in ids],
                  "blocking": [], "nonblocking": [], "decisions": []}
     value.update(act.get("value", {}))
+    for entry in value.get("criteria", []):
+        entry.setdefault("evidence", "ran")
     return "done\n" + json.dumps(value)
 
 
@@ -164,8 +172,12 @@ def gh(world, args):
         if "deployments" in args[1]:
             return world["deployments"]
         if "check-suites" in args[1]:
-            return {"check_suites": [{"app": {"slug": slug}, "latest_check_runs_count": count}
+            return {"check_suites": [{"app": {"slug": slug}, "latest_check_runs_count": count,
+                                      "status": world.get("suite_status", "completed")}
                                      for slug, count in world["suites"]]}
+        if "check-runs" in args[1]:
+            return {"check_runs": [{"name": name, "status": "completed" if value else "in_progress",
+                                    "conclusion": value} for name, value in world["base_checks"]]}
         return {"statuses": []}
     raise Refused(f"unexpected gh {args}")
 

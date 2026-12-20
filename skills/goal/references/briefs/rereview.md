@@ -16,6 +16,10 @@ Each claim is a possible defect. Reproduce it at `{{sha}}`; do not assume that i
 ## Acceptance criteria to check (frozen)
 {{acceptance}}
 
+## Runner checks
+The runner found these in the diff. Report each one in `criteria` with its id, like an acceptance criterion.
+{{risks}}
+
 ## Decisions (frozen)
 {{decisions}}
 
@@ -24,6 +28,6 @@ Each claim is a possible defect. Reproduce it at `{{sha}}`; do not assume that i
 2. Run the check of each criterion listed above and report its status. Add another criterion only if this diff breaks it.
 3. Look for defects that this diff adds. Existing problems, style and optional improvements are `nonblocking`.
 
-`PASS` requires every listed criterion `pass` and no blocking item. Reply with exactly one JSON object and nothing else:
+`PASS` requires every listed criterion and runner check `pass` and no blocking item. Reply with exactly one JSON object and nothing else:
 
 {"sha": "{{sha}}", "verdict": "PASS", "criteria": [{"id": "", "status": "pass", "evidence": "command and result"}], "blocking": [{"path": "", "line": 0, "scenario": "input or state -> wrong result, with the run", "criterion": null}], "nonblocking": [{"path": "", "line": 0, "text": ""}], "decisions": []}

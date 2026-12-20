@@ -15,6 +15,10 @@ Change under review: `git diff {{range}}`
 ## Acceptance criteria (frozen)
 {{acceptance}}
 
+## Runner checks
+The runner found these in the diff. Report each one in `criteria` with its id, like an acceptance criterion.
+{{risks}}
+
 ## Decisions (frozen)
 {{decisions}}
 
@@ -28,6 +32,6 @@ Change under review: `git diff {{range}}`
 4. `blocking` is only for a reproducible defect, a missed criterion or a broken decision. Style, taste and optional improvements are `nonblocking`.
 5. Record a decision only when the change makes a `data_loss`, `security`, `privacy_legal`, `cost`, `compatibility` or `contract_change` choice that the decisions above do not cover.
 
-`PASS` requires every criterion `pass` and no blocking item. Reply with exactly one JSON object and nothing else:
+`PASS` requires every criterion and runner check `pass` and no blocking item. Reply with exactly one JSON object and nothing else:
 
 {"sha": "{{sha}}", "verdict": "PASS", "criteria": [{"id": "", "status": "pass", "evidence": "command and result"}], "blocking": [{"path": "", "line": 0, "scenario": "input or state -> wrong result, with the run", "criterion": null}], "nonblocking": [{"path": "", "line": 0, "text": ""}], "decisions": []}
