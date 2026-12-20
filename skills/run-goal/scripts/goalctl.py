@@ -37,7 +37,7 @@ MAX_PARALLEL = 3
 REPAIRS_BEFORE_REPLAN = 2
 MAX_NUDGES = 2
 MAX_SYNCS = 5
-TURN_ALERT_SECONDS = 5400
+TURN_ALERT_SECONDS = 1800
 NO_CHECKS_GRACE = 90
 CRITIQUE_WAIT = 240
 ROLES = {"plan": "planner", "impl": "worker", "review": "reviewer", "rereview": "re-reviewer",
@@ -218,8 +218,11 @@ def validate_contract(contract):
         need(isinstance(item.get("depends_on", []), list) and set(item.get("depends_on", [])) <= set(keys) - {key},
              f"{key}.depends_on: other issue keys")
         validate_acceptance(item.get("acceptance"), key)
-    if len(issues) > 1 or "acceptance" in contract:
+    if len(issues) > 1:
         validate_acceptance(contract.get("acceptance"), "goal")
+    else:
+        need(not contract.get("acceptance"), "goal.acceptance is only for two or more issues; with one issue put these "
+             "criteria in the issue, where the review checks them before the merge")
     try:
         tuple(TopologicalSorter({item["key"]: item.get("depends_on", []) for item in issues}).static_order())
     except CycleError as exc:
@@ -293,6 +296,10 @@ def check_result(checks, required=()):
     if missing or pending:
         return "wait", [(name, "") for name in sorted(missing | pending)]
     return "pass", []
+
+
+def ci_text(policy):
+    return ", ".join(f"`{name}`" for name in policy["required_checks"]) or "none"
 
 
 def bullets(items):
@@ -746,10 +753,12 @@ class Runner:
             self.save()
         path = self.checkout(f"goal-{self.goal}", check["sha"])
         answers = [entry for entry in self.state["questions"] if entry["kind"] == "decision" and entry["answer"]]
+        tested = any(item["merge_sha"] == check["sha"] and (item.get("base_ci") or "").startswith("pass")
+                     for item in merged.values())
         reply = self.turn("goal", "goal", render_brief(
             "goal", repo=self.contract["repo"], cwd=path, base=self.base_ref(), sha=check["sha"],
             outcome=self.contract["outcome"], acceptance=acceptance_text(self.contract),
-            decisions=decisions_text(self.contract, answers),
+            decisions=decisions_text(self.contract, answers), ci=ci_text(self.contract["policy"]) if tested else "none",
             merged=bullets(f"PR #{item['pr']}: {self.specs[key]['title']}" for key, item in merged.items())), path)
         if reply is None:
             return
@@ -944,7 +953,8 @@ class Runner:
             return None
         if info["Status"] not in ("idle", "error", "closed"):
             if time.time() - turn["at"] > TURN_ALERT_SECONDS:
-                self.notify(f"slow-{key}-{turn['name']}", f"{key} {turn['name']} has run for over 90 minutes.")
+                self.notify(f"slow-{key}-{turn['name']}",
+                            f"{key} {turn['name']} has run for over {TURN_ALERT_SECONDS // 60} minutes.")
             return None
         delivered, text = agent_reply(agent_log(turn["agent"]), marker)
         if not delivered and time.time() - turn["at"] < 120:
@@ -990,7 +1000,8 @@ class Runner:
                 "branch": item["branch"], "sha": item["sha"], "base": self.base_ref(),
                 "acceptance": acceptance_text(issue), "decisions": decisions_text(self.contract, answers),
                 "out_of_scope": bullets(issue.get("out_of_scope", [])),
-                "evidence": bullets(self.contract["evidence"]), "notes": bullets(item["notes"])}
+                "evidence": bullets(self.contract["evidence"]), "notes": bullets(item["notes"]),
+                "ci": ci_text(self.contract["policy"])}
 
     # -- plan
 
@@ -1104,7 +1115,8 @@ class Runner:
                           "--title", issue["title"], "--body-file", "-", stdin=body)
             item["pr"] = int(url.rstrip("/").rsplit("/", 1)[1])
             self.event("pr", key, number=item["pr"])
-        self.move(key, "ci", pushed_at=time.time())
+        # CI and the review run at the same time; the merge needs both on this commit.
+        self.move(key, "ci" if item["passed_sha"] == item["sha"] else "review", pushed_at=time.time())
 
     def pr_view(self, item):
         return self.gh_json("pr", "view", item["pr"], "--repo", self.contract["repo"], "--json",
@@ -1121,19 +1133,29 @@ class Runner:
             return "wait", []
         return check_result(checks, self.contract["policy"]["required_checks"])
 
-    def on_ci(self, key, item, issue):
+    def pushed_view(self, key, item):
+        """The open PR at the pushed commit, or None while GitHub catches up or the branch takes the base."""
         view = self.pr_view(item)
-        need(view["state"] == "OPEN", f"PR #{item['pr']} is {view['state']} before review")
+        need(view["state"] == "OPEN", f"PR #{item['pr']} is {view['state']} before the merge")
         if view["headRefOid"] != item["sha"]:
             need(time.time() - item["pushed_at"] < 600, f"PR #{item['pr']} head is not the verified commit")
-            return
+            return None
         if view["mergeable"] == "CONFLICTING":
             self.sync_base(key, item)
+            return None
+        return view
+
+    def ci_findings(self, checks):
+        return [{"id": f"CI-{index}", "text": f"CI check {name} failed. {self.ci_log(url)}", "criterion": None}
+                for index, (name, url) in enumerate(checks, 1)]
+
+    def on_ci(self, key, item, issue):
+        view = self.pushed_view(key, item)
+        if view is None:
             return
         result, checks = self.ci_result(item, view)
         if result == "fail":
-            self.repair(key, item, [{"id": f"CI-{index}", "text": f"CI check {name} failed. {self.ci_log(url)}",
-                                     "criterion": None} for index, (name, url) in enumerate(checks, 1)])
+            self.repair(key, item, self.ci_findings(checks))
         elif result == "infra":
             raise GoalError(f"CI did not finish normally: {', '.join(name for name, _ in checks)}. "
                             "Rerun it on GitHub")
@@ -1173,6 +1195,8 @@ class Runner:
     # -- review
 
     def on_review(self, key, item, issue):
+        if not item["turn"] and self.pushed_view(key, item) is None:
+            return
         path = self.checkout(f"review-{self.goal}-{key}", item["sha"])
         role = "rereview" if item["reviewed_sha"] else "review"
         self.fetch(item)
@@ -1197,6 +1221,7 @@ class Runner:
             return
         if reply["sha"] != item["sha"]:
             raise GoalError(f"review covered {reply['sha']}, PR head is {item['sha']}")
+        view = self.pr_view(item)  # before the reply is consumed, so that a network error repeats nothing
         wanted = {entry["id"] for entry in affected} | set(open_risks)
         got = {entry.get("id"): entry["status"] for entry in reply["criteria"]}
         run(["git", "worktree", "remove", "--force", path], cwd=self.store.root, check=False)
@@ -1221,11 +1246,13 @@ class Runner:
         passed = reply["verdict"] == "PASS" and not claims and all_pass
         self.event("review", key, role=role, sha=item["sha"], passed=passed, claims=len(claims))
         if passed:
-            item["claims"] = []
-            self.move(key, "merge", passed_sha=item["sha"])
+            item.update(claims=[], scope="delta")
+            self.move(key, "ci", passed_sha=item["sha"])
             return
         item.update(claims=claims, scope="delta")
-        self.repair(key, item, claims)
+        # A check that is already red joins this repair; one that still runs is not worth the wait.
+        result, checks = self.ci_result(item, view) if view["headRefOid"] == item["sha"] else ("wait", [])
+        self.repair(key, item, claims + (self.ci_findings(checks) if result == "fail" else []))
 
     # -- merge
 
@@ -1313,17 +1340,37 @@ class Runner:
         absent = [name for name in self.contract["policy"]["required_checks"] if name not in ran]
         return *check_result(checks), absent if ran else absent or ["any check"]
 
+    def repeats_pr(self, item, pending):
+        """True when the base runs only checks that already passed in the PR on the same content."""
+        self.fetch(item)
+        if len({self.git(item, "rev-parse", f"{item[name]}^{{tree}}") for name in ("merge_sha", "passed_sha")}) > 1:
+            return False
+        values = {}
+        for entry in self.pr_view(item)["statusCheckRollup"] or []:
+            values.setdefault(entry.get("name") or entry.get("context"), set()).add(
+                entry.get("conclusion") or entry.get("state"))
+        if not values or any(value != {"SUCCESS"} for value in values.values()) \
+                or not {name for name, _ in pending} <= {*values, "github-actions suite"}:
+            return False  # a check that the PR skipped, or one that it does not have, may run on the base
+        flows = [{entry["workflow_id"] for entry in self.gh_json(
+            "api", f"repos/{self.contract['repo']}/actions/runs?head_sha={item[name]}&per_page=100")["workflow_runs"]
+            if entry["event"] in events} for name, events in (("merge_sha", {"push"}),
+                                                              ("passed_sha", {"push", "pull_request"}))]
+        return bool(flows[0]) and flows[0] <= flows[1]
+
     def check_base(self, key, item):
         """Record the base branch CI after a merge and pause the goal when it is red. False while it runs."""
         result, checks, absent = self.base_ci(item["merge_sha"])
         names = clip(", ".join(sorted({name for name, _ in checks})), 200)
         base = self.contract["base"]
-        if result == "wait":
+        if result == "wait" and not self.repeats_pr(item, checks):
             if time.time() - item["merged_at"] > 3600:
                 self.notify(f"base-ci-{key}", f"{base} has waited over 60 minutes for checks after the merge of "
                             f"PR #{item['pr']}: {names}")
             return False
-        if result == "pass":
+        if result == "wait":
+            item["base_ci"] = f"pass in the PR on the same content; the repeated run on {base} was not awaited"
+        elif result == "pass":
             item["base_ci"] = f"not run: {', '.join(absent)}" if absent else "pass"
         else:
             item["base_ci"] = f"{result}: {names}"
@@ -1381,6 +1428,7 @@ class Critic(Runner):
         try:
             self.state["result"] = self.turn("contract", "critique", render_brief(
                 "critique", repo=self.contract["repo"], cwd=path, sha=item["sha"],
+                ci=ci_text(self.contract["policy"]),
                 contract=json.dumps(self.contract, indent=1, ensure_ascii=False)), path)
         finally:
             self.save()
@@ -1602,6 +1650,16 @@ def cmd_status(args, store):
             "more_questions": max(0, len(questions) - 5)}
 
 
+def phase_minutes(events, key):
+    """Minutes of one issue in each phase. `ci` is only the wait that is left after the review."""
+    moves = [(datetime.fromisoformat(entry["at"]), entry["to"]) for entry in events
+             if entry["kind"] == "phase" and entry["issue"] == key]
+    total = {}
+    for (start, phase), (end, _) in zip(moves, moves[1:]):
+        total[phase] = total.get(phase, 0) + (end - start).total_seconds() / 60
+    return {phase: round(value, 1) for phase, value in total.items()}
+
+
 def cmd_report(args, store):
     contract, state = store.load(args.goal)
     events = [json.loads(line) for line in (store.dir(args.goal) / "events.jsonl").read_text().splitlines()]
@@ -1613,7 +1671,8 @@ def cmd_report(args, store):
             "goal_check": {name: (state.get("check") or {}).get(name) for name in
                            ("result", "sha", "criteria", "findings")},
             "issues": {key: {"phase": item["phase"], "issue": item["number"], "pr": item["pr"],
-                             "merge_sha": item["merge_sha"], "repairs": item["repairs"], "replans": item["replans"],
+                             "merge_sha": item["merge_sha"], "minutes": phase_minutes(events, key),
+                             "repairs": item["repairs"], "replans": item["replans"],
                              "criteria": item["criteria"], "base_ci": item.get("base_ci"), "reason": item["reason"],
                              "auto_decisions": [f"{clip(entry['question'], 160)} -> {clip(entry.get('choice', ''), 160)}"
                                                 for entry in item["decisions"][:10]],

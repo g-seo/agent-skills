@@ -30,9 +30,10 @@ You are the only writer in this worktree. Do not push, open or edit PRs or issue
 
 ## Work
 1. Follow the plan and the repository instructions. Do not weaken, reword or skip a criterion or decision.
-2. Add or change tests that fail without the change. Run each criterion's check and the targeted tests.
+2. Add or change tests that fail without the change. Run each criterion's check, the tests of the changed code and its callers, and the fast lint and type checks.
+   CI checks that gate the merge: {{ci}}. They run on your commit after you finish. Do not run the full test suite or a full build that they run, even if a check or the plan names it, and say in `tests` that it is left to CI. If this says `none`, run the test suite once, after your last commit.
 3. Check the real behavior once (run the program, endpoint or page). If that is impossible here, give the specific reason.
-4. Review your own diff, then commit only the intended files in small commits. Leave the worktree clean.
+4. Review your own diff against every criterion and decision, then commit only the intended files in small commits. Leave the worktree clean.
 
 Decide ordinary details yourself and record them with category `normal` and a `choice`. Report `blocked` with a `question` when the plan cannot work or a decision is `data_loss`, `security`, `privacy_legal`, `cost`, `compatibility` or `contract_change`. Before you report `blocked`, commit or revert your edits.
 

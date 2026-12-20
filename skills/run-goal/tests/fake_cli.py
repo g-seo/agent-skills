@@ -171,6 +171,9 @@ def gh(world, args):
     if args[0] == "api":
         if "deployments" in args[1]:
             return world["deployments"]
+        if "actions/runs" in args[1]:
+            event = "push" if any(pr.get("merge") and pr["merge"] in args[1] for pr in world["prs"]) else "pull_request"
+            return {"workflow_runs": [{"workflow_id": flow, "event": event} for flow in world["flows"][event]]}
         if "check-suites" in args[1]:
             return {"check_suites": [{"app": {"slug": slug}, "latest_check_runs_count": count,
                                       "status": world.get("suite_status", "completed")}
