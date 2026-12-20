@@ -38,6 +38,9 @@ def issue(key, depends_on=(), touches=None, criteria=2, **extra):
 
 
 def contract(*issues, **extra):
+    if len(issues) > 1:
+        extra = {"acceptance": [{"id": "GOAL-1", "given": "all merged", "when": "it runs", "then": "it works",
+                                 "check": "run it"}], **extra}
     return {"goal": "demo-goal", "title": "Demo", "outcome": "It works", "repo": "o/r", "base": "main",
             "decisions": [{"id": "D1", "question": "Which?", "answer": "This", "source": "user"}],
             "evidence": ["a.txt:1"], "open_questions": [],
@@ -132,7 +135,12 @@ class Base(unittest.TestCase):
         self.world.update(script=script or {}, **world)
         self.put()
         draft = self.call("draft", stdin=json.dumps(value))
+        self.critiqued(draft["digest"])
         self.call("approve", "demo-goal", "--digest", draft["digest"])
+
+    def critiqued(self, digest):
+        """Skip the critique, which has its own tests."""
+        g.write_json(self.store.dir("demo-goal") / "critique.json", {"digest": digest, "result": {"weak_criteria": []}})
 
     def tick(self):
         """A new runner for every tick: each step must survive a restart."""
@@ -283,6 +291,14 @@ class Review(Base):
                          ["plan-1", "impl-1", "review-1", "rereview-1", "rereview-2", "plan-2", "review-2"])
         self.assertIn("BOOM", mine[5]["prompts"][0])
         self.assertEqual(len(mine[1]["prompts"]), 4)
+
+    def test_pass_without_evidence_is_not_accepted(self):
+        bare = {"value": {"criteria": [{"id": "AC-1", "status": "pass", "evidence": " "},
+                                       {"id": "AC-2", "status": "pass", "evidence": "ran"}]}}
+        self.begin(contract(), {"A/review-1": bare})
+        self.drive()
+        self.assertEqual((self.phase("A"), self.world["merged"]), ("question", []))
+        self.assertIn("needs evidence", self.agents("review")[0]["prompts"][1])
 
     def test_unverified_or_missing_criterion_blocks(self):
         for criteria in ([{"id": "AC-1", "status": "pass"}, {"id": "AC-2", "status": "unverified"}],
@@ -500,7 +516,8 @@ class DiffRisks(Base):
                         self.assertEqual(self.phase("A"), "merged")
 
     def test_reviewer_must_pass_each_runner_check(self):
-        silent = {"value": {"criteria": [{"id": "AC-1", "status": "pass"}, {"id": "AC-2", "status": "pass"}]}}
+        silent = {"value": {"criteria": [{"id": "AC-1", "status": "pass", "evidence": "ran"},
+                                         {"id": "AC-2", "status": "pass", "evidence": "ran"}]}}
         self.begin(contract(), {"A/impl-1": {"file": "src/authGuard.py"}, "A/review-1": silent})
         self.drive()
         prompt = self.agents("review")[0]["prompts"][0]
@@ -544,7 +561,8 @@ class DiffRisks(Base):
 
     def test_failed_check_is_dropped_when_the_repair_removes_its_cause(self):
         fail = {"value": {"verdict": "FAIL", "criteria": [
-            {"id": "AC-1", "status": "pass"}, {"id": "AC-2", "status": "pass"}, {"id": "RISK-SCOPE", "status": "fail"}]}}
+            {"id": "AC-1", "status": "pass", "evidence": "ran"}, {"id": "AC-2", "status": "pass", "evidence": "ran"},
+            {"id": "RISK-SCOPE", "status": "fail"}]}}
         self.begin(contract(), {"A/impl-1": {"file": "extra.txt"}, "A/review-1": fail,
                                 "A/impl-2": {"delete": "extra.txt"}})
         self.drive()
@@ -561,6 +579,124 @@ class DiffRisks(Base):
                                ("docs/auth.md", False), ("tests/test_auth.py", False)):
             self.assertEqual(g.guarded(path), expected, path)
         self.assertEqual(g.undeclared(["a.txt"], ["tests/migrations/1.py", "docs/migrations/1.md"]), [])
+
+
+class Critique(Base):
+    def draft(self, **extra):
+        return self.call("draft", stdin=json.dumps({**contract(), **extra}))
+
+    def critique(self, *args):
+        for _ in range(5):
+            result = self.call("critique", "demo-goal", "--wait", "0", *args)
+            if result["critique"] == "done":
+                return result
+        self.fail("still running")
+
+    def test_approval_needs_a_critique_by_another_session(self):
+        question = {"question": "Keep old rows?", "why": "lost", "options": ["yes"], "recommendation": "yes"}
+        self.change(script={"contract/critique-1": {"value": {"missing_decisions": [question]}}})
+        draft = self.draft()
+        self.assertEqual(draft["critique"], "required")
+        self.assertIn("run `critique", self.call("approve", "demo-goal", "--digest", draft["digest"], ok=False))
+        self.assertEqual(self.critique()["missing_decisions"], [question])
+        agent = self.pull()["agents"][0]
+        self.assertEqual(agent["model"], "model-planner")
+        self.assertEqual(agent["env"]["GH_TOKEN"], "")
+        self.assertIn('"outcome": "It works"', agent["prompts"][0])
+        self.assertEqual(self.git("worktree", "list").count("\n"), 0)
+        # The corrected draft needs no second session.
+        self.assertEqual(self.draft(title="Fixed")["critique"], "done on an earlier draft")
+        self.call("approve", "demo-goal", "--digest", self.draft(title="Fixed")["digest"])
+        self.drive()
+        self.assertEqual(self.phase("A"), "merged")
+
+    def test_waiting_again_continues_the_same_session(self):
+        self.change(hold=True)
+        self.draft()
+        for _ in range(3):
+            self.assertEqual(self.call("critique", "demo-goal", "--wait", "0")["critique"], "running")
+        self.assertEqual(len(self.pull()["agents"]), 1)
+        # A new draft replaces the running session and still needs a result.
+        draft = self.draft(title="Other")
+        self.call("critique", "demo-goal", "--wait", "0")
+        self.assertEqual([agent["archived"] for agent in self.pull()["agents"]], [True, False])
+        self.call("approve", "demo-goal", "--digest", draft["digest"], ok=False)
+
+    def test_unusable_critique_can_be_run_again(self):
+        self.change(script={"contract/critique-1": {"text": "no"}})
+        self.draft()
+        for _ in range(6):
+            with contextlib.suppress(AssertionError):
+                self.critique()
+                break
+        self.assertEqual(len(self.pull()["agents"]), 2)
+
+
+class GoalCheck(Base):
+    PAIR = (issue("A"), issue("B", depends_on=["A"]))
+
+    def test_several_issues_need_goal_criteria(self):
+        value = contract(*self.PAIR)
+        del value["acceptance"]
+        self.assertIn("goal.acceptance", self.call("draft", stdin=json.dumps(value), ok=False))
+
+    def test_final_base_is_checked_by_a_new_reviewer(self):
+        self.begin(contract(*self.PAIR))
+        self.drive()
+        (agent,) = self.agents("goal")
+        main = self.git("rev-parse", "main", cwd=self.remote)
+        self.assertEqual(agent["model"], "model-reviewer")
+        self.assertIn(main, agent["prompts"][0])
+        self.assertNotIn("SECRET", agent["prompts"][0])
+        check = self.call("report", "demo-goal")["goal_check"]
+        self.assertEqual((check["result"], check["sha"], check["criteria"]), ("pass", main, {"GOAL-1": "pass"}))
+        self.assertIn("deployment needs their approval", self.world["lead"][-1])
+        self.assertEqual(self.state()["phase"], "done")
+        self.assertNotIn("goal-demo-goal", self.git("worktree", "list"))
+
+    def test_unmet_goal_is_reported_and_an_amendment_checks_it_again(self):
+        defect = {"path": "a.txt", "line": 1, "scenario": "A ignores B"}
+        cases = (({"verdict": "FAIL", "blocking": [defect]}, "fail"),
+                 ({"criteria": []}, "unverified"),
+                 ({"verdict": "PASS", "blocking": [defect]}, "fail"),
+                 ({"sha": "0" * 40}, "unverified"))
+        for value, expected in cases:
+            with self.subTest(value=value):
+                self.doCleanups()
+                self.setUp()
+                self.begin(contract(*self.PAIR), {"goal/goal-1": {"value": value}})
+                self.drive()
+                self.assertEqual(self.call("status", "demo-goal")["goal_check"], expected)
+                self.assertIn("do not offer deployment", self.world["lead"][-1])
+                self.change(script={})
+                draft = self.call("draft", "--amend", stdin=json.dumps(contract(*self.PAIR, issue("C"))))
+                self.call("approve", "demo-goal", "--digest", draft["digest"])
+                self.drive()
+                self.assertEqual(self.phase("C"), "merged")
+                self.assertEqual(self.call("status", "demo-goal")["goal_check"], "pass")
+                self.assertEqual(len(self.agents("goal")), 2)
+                self.assertIn("deployment needs their approval", self.world["lead"][-1])
+
+    def test_incomplete_or_paused_goal_is_not_checked(self):
+        self.begin(contract(*self.PAIR), {"B/plan-1": {"value": {"contradictions": ["no"]}}})
+        self.drive()
+        self.call("stop", "demo-goal")
+        state = self.state()
+        state["issues"]["B"]["phase"] = "stopped"
+        g.write_json(self.store.dir("demo-goal") / "state.json", state)
+        self.drive()
+        self.assertEqual(self.state()["check"]["result"], "not run: B stopped")
+        for choice, expected in (("--allow", "pass"), ("--deny", "not run: declined by the user")):
+            with self.subTest(choice=choice):
+                self.doCleanups()
+                self.setUp()
+                self.begin(contract(issue("A"), acceptance=contract(*self.PAIR)["acceptance"]),
+                           base_checks=[["ci", "failure"]])
+                self.drive()
+                self.assertEqual((self.agents("goal"), self.state()["phase"]), ([], "running"))
+                self.answer("Q1", choice)
+                self.drive()
+                self.assertEqual((self.state()["check"]["result"], self.state()["phase"]), (expected, "done"))
 
 
 class Decisions(Base):

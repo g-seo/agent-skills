@@ -39,7 +39,9 @@ MAX_NUDGES = 2
 MAX_SYNCS = 5
 TURN_ALERT_SECONDS = 5400
 NO_CHECKS_GRACE = 90
-ROLES = {"plan": "planner", "impl": "worker", "review": "reviewer", "rereview": "re-reviewer"}
+CRITIQUE_WAIT = 240
+ROLES = {"plan": "planner", "impl": "worker", "review": "reviewer", "rereview": "re-reviewer",
+         "critique": "planner", "goal": "reviewer"}
 CRITICAL = {"data_loss", "security", "privacy_legal", "cost", "compatibility", "contract_change"}
 ACTIVE = {"setup", "plan", "implement", "publish", "ci", "review", "merge", "verify"}
 TERMINAL = {"merged", "stopped"}
@@ -165,10 +167,22 @@ def text_list(value):
     return isinstance(value, list) and all(isinstance(item, str) and item.strip() for item in value)
 
 
+def validate_acceptance(criteria, name):
+    need(isinstance(criteria, list) and criteria, f"{name}.acceptance: at least one")
+    ids = []
+    for entry in criteria:
+        need(isinstance(entry, dict) and set(entry) == {"id", "given", "when", "then", "check"}
+             and all(isinstance(value, str) and value.strip() for value in entry.values()),
+             f"{name}.acceptance: id, given, when, then, check")
+        ids.append(entry["id"])
+    need(len(ids) == len(set(ids)), f"{name}.acceptance: duplicate ids")
+    need(not [ident for ident in ids if ident.startswith("RISK-")], f"{name}.acceptance: RISK- ids are reserved")
+
+
 def validate_contract(contract):
     need(isinstance(contract, dict), "contract must be an object")
     allowed = {"goal", "title", "outcome", "repo", "base", "decisions", "evidence", "open_questions",
-               "permissions", "issues", "policy"}
+               "permissions", "issues", "policy", "acceptance"}
     need(set(contract) <= allowed, f"unknown contract fields: {sorted(set(contract) - allowed)}")
     need(re.fullmatch(r"[a-z0-9][a-z0-9-]{2,60}", str(contract.get("goal", ""))), "goal: lowercase kebab-case id")
     need(re.fullmatch(r"[\w.-]+/[\w.-]+", str(contract.get("repo", ""))), "repo: owner/name")
@@ -203,16 +217,9 @@ def validate_contract(contract):
         need(isinstance(item.get("out_of_scope", []), list), f"{key}.out_of_scope: list")
         need(isinstance(item.get("depends_on", []), list) and set(item.get("depends_on", [])) <= set(keys) - {key},
              f"{key}.depends_on: other issue keys")
-        criteria = item.get("acceptance")
-        need(isinstance(criteria, list) and criteria, f"{key}.acceptance: at least one")
-        ids = []
-        for entry in criteria:
-            need(isinstance(entry, dict) and set(entry) == {"id", "given", "when", "then", "check"}
-                 and all(isinstance(value, str) and value.strip() for value in entry.values()),
-                 f"{key}.acceptance: id, given, when, then, check")
-            ids.append(entry["id"])
-        need(len(ids) == len(set(ids)), f"{key}.acceptance: duplicate ids")
-        need(not [ident for ident in ids if ident.startswith("RISK-")], f"{key}.acceptance: RISK- ids are reserved")
+        validate_acceptance(item.get("acceptance"), key)
+    if len(issues) > 1 or "acceptance" in contract:
+        validate_acceptance(contract.get("acceptance"), "goal")
     try:
         tuple(TopologicalSorter({item["key"]: item.get("depends_on", []) for item in issues}).static_order())
     except CycleError as exc:
@@ -356,6 +363,12 @@ def load_profiles():
     return found
 
 
+def new_check_state(previous=None):
+    """Turn numbers continue, because a repeated number would adopt the earlier session and its old reply."""
+    return {"turn": None, "counts": (previous or {}).get("counts", {}), "sha": None, "result": None, "criteria": {}, "findings": [], "errors": 0,
+            "retry_at": None}
+
+
 def new_issue_state():
     return {"phase": "waiting", "number": None, "worktree": None, "branch": None, "pr": None, "sha": None,
             "impl": None, "turn": None, "counts": {}, "plan": None, "mode": "implement", "repairs": 0, "replans": 0,
@@ -436,7 +449,8 @@ REPLY = {
     "review": {"sha": str, "verdict": str, "criteria": list, "blocking": list, "nonblocking": list,
                "decisions": list},
 }
-REPLY["rereview"] = REPLY["review"]
+REPLY["rereview"] = REPLY["goal"] = REPLY["review"]
+REPLY["critique"] = {"missing_decisions": list, "weak_criteria": list, "contradictions": list}
 
 
 def reply_problem(role, value):
@@ -445,7 +459,7 @@ def reply_problem(role, value):
     for key, kind in REPLY[role].items():
         if not isinstance(value[key], kind):
             return f"{key} has the wrong type"
-    for item in value["decisions"] + ([value["question"]] if value.get("question") else []):
+    for item in value.get("decisions", []) + ([value["question"]] if value.get("question") else []):
         if not isinstance(item, dict) or not str(item.get("question", "")).strip() or not item.get("category"):
             return "each decision needs category and question"
         if item["category"] not in CRITICAL | {"normal"}:
@@ -454,12 +468,14 @@ def reply_problem(role, value):
         return "status must be done or blocked"
     if role == "impl" and value["status"] == "blocked" and not value["question"]:
         return "blocked needs a question"
-    if role in ("review", "rereview"):
+    if role in ("review", "rereview", "goal"):
         if value["verdict"] not in ("PASS", "FAIL"):
             return "verdict must be PASS or FAIL"
         if any(not isinstance(item, dict) or item.get("status") not in ("pass", "fail", "unverified")
                for item in value["criteria"]):
             return "each criterion needs id and status pass, fail or unverified"
+        if any(item["status"] == "pass" and not str(item.get("evidence") or "").strip() for item in value["criteria"]):
+            return "each criterion with status pass needs evidence: the command and the result you observed"
         if any(not isinstance(item, dict) or not str(item.get("scenario", "")).strip() for item in value["blocking"]):
             return "each blocking finding needs a scenario"
         if value["verdict"] == "FAIL" and not value["blocking"] \
@@ -577,7 +593,7 @@ class Runner:
         turn = item["turn"]
         if turn and turn["agent"]:
             run(["paseo", "archive", turn["agent"], "--force"], env=paseo_env())
-            if item["impl"] == turn["agent"]:
+            if item.get("impl") == turn["agent"]:
                 item["impl"] = None
         item["turn"] = None
 
@@ -609,6 +625,10 @@ class Runner:
                         question["answer"] = "superseded by an approved contract amendment"
         for key in removed:
             del self.state["issues"][key]
+        if self.state.get("check"):
+            self.drop_agent(self.state["check"])
+            self.state["check"] = new_check_state(self.state["check"])
+        self.state["notified"] = [ident for ident in self.state["notified"] if not ident.startswith("done-")]
         self.contract = contract
         self.specs = {item["key"]: item for item in contract["issues"]}
         self.state["contract_digest"] = digest(contract)
@@ -655,18 +675,103 @@ class Runner:
     def in_flight(self):
         phases = {item["phase"] for item in self.state["issues"].values()}
         if phases <= TERMINAL:
+            progress = self.goal_check()
+            if progress != "done":
+                self.state["phase"] = "running"
+                self.save()
+                return progress == "running"
             if self.state["phase"] != "done":
                 self.state["phase"] = "done"
                 counts = [item["phase"] for item in self.state["issues"].values()]
+                result = self.state["check"]["result"]
                 self.notify(f"done-{self.state['contract_digest'][-8:]}",
-                            f"finished: {counts.count('merged')} merged, {counts.count('stopped')} stopped. "
-                            "Report to the user; deployment needs their approval.")
+                            f"finished: {counts.count('merged')} merged, {counts.count('stopped')} stopped, "
+                            f"goal check: {result}. Report to the user; "
+                            + ("deployment needs their approval." if result in ("pass", "not needed")
+                               else "the goal is not proven, so do not offer deployment."))
                 self.flush()
             return False
         self.state["phase"] = "running"
         if phases & ACTIVE and not (self.state["halted"] and phases & ACTIVE <= {"merge"}):
             return True
         return any(self.startable(key) for key, item in self.state["issues"].items() if item["phase"] == "waiting")
+
+    def goal_check(self):
+        """Judge the combined result on the final base. 'running', 'paused' until an answer, or 'done'."""
+        check = self.state["check"] = self.state.get("check") or new_check_state()
+        stopped = [key for key, item in self.state["issues"].items() if item["phase"] == "stopped"]
+        if check["result"]:
+            return "done"
+        if not self.contract.get("acceptance"):
+            check["result"] = "not needed"
+        elif stopped:
+            check["result"] = f"not run: {', '.join(stopped)} stopped"
+        elif self.state["halted"]:
+            if any(entry["issue"] is None and entry["answer"] is None for entry in self.state["questions"]):
+                return "paused"
+            check["result"] = "not run: declined by the user"
+        elif check["retry_at"] and time.time() < check["retry_at"]:
+            return "running"
+        else:
+            try:
+                self.run_goal_check(check)
+                check["errors"], check["retry_at"] = 0, None
+            except GoalError as exc:
+                check.update(result="unverified", findings=[str(exc)])
+            except Exception as exc:
+                check["errors"] += 1
+                check["retry_at"] = time.time() + min(300, POLL_SECONDS * 2 ** min(check["errors"], 5))
+                self.event("error", "goal", error=clip(f"{type(exc).__name__}: {exc}", 400))
+                if check["errors"] == 8:
+                    self.notify(f"error-goal-{check['sha']}", f"the goal check keeps failing: {exc}")
+        if not check["result"]:
+            return "running"
+        check["turn"] = None
+        if check["sha"]:
+            run(["git", "worktree", "remove", "--force", self.checkout(f"goal-{self.goal}", check["sha"])],
+                cwd=self.store.root, check=False)
+        self.event("goal_check", sha=check["sha"], result=check["result"])
+        self.save()
+        return "done"
+
+    def run_goal_check(self, check):
+        base = self.contract["base"]
+        merged = {key: item for key, item in self.state["issues"].items() if item["phase"] == "merged"}
+        if not check["sha"]:
+            run(["git", "fetch", "-q", "origin", base], cwd=self.store.root)
+            sha = out(["git", "rev-parse", self.base_ref()], cwd=self.store.root)
+            for item in merged.values():
+                run(["git", "merge-base", "--is-ancestor", item["merge_sha"], sha], cwd=self.store.root)
+            check["sha"] = sha
+            self.save()
+        path = self.checkout(f"goal-{self.goal}", check["sha"])
+        answers = [entry for entry in self.state["questions"] if entry["kind"] == "decision" and entry["answer"]]
+        reply = self.turn("goal", "goal", render_brief(
+            "goal", repo=self.contract["repo"], cwd=path, base=self.base_ref(), sha=check["sha"],
+            outcome=self.contract["outcome"], acceptance=acceptance_text(self.contract),
+            decisions=decisions_text(self.contract, answers),
+            merged=bullets(f"PR #{item['pr']}: {self.specs[key]['title']}" for key, item in merged.items())), path)
+        if reply is None:
+            return
+        need(reply["sha"] == check["sha"], f"the goal check covered {reply['sha']}, not {check['sha']}")
+        got = {entry.get("id"): entry["status"] for entry in reply["criteria"]}
+        check["criteria"] = {entry["id"]: got.get(entry["id"], "unverified") for entry in self.contract["acceptance"]}
+        check["findings"] = [f"{entry.get('path', '')}:{entry.get('line', '')} {entry['scenario']}"
+                             for entry in reply["blocking"]]
+        check["findings"] += [f"{entry['id']} is {entry['status']}: {entry.get('evidence', '')}"
+                              for entry in reply["criteria"] if entry["status"] != "pass" and entry.get("id")]
+        statuses = set(check["criteria"].values())
+        check.update(result="pass" if reply["verdict"] == "PASS" and statuses == {"pass"}
+                     and not check["findings"] else
+                     "fail" if reply["blocking"] or "fail" in statuses else "unverified")
+
+    def checkout(self, name, sha):
+        """A throwaway detached worktree."""
+        path = self.store.root / ".worktrees" / f"{name}-{sha[:12]}"
+        if not path.exists():
+            run(["git", "worktree", "prune"], cwd=self.store.root)
+            run(["git", "worktree", "add", "-q", "--detach", path, sha], cwd=self.store.root)
+        return path
 
     # -- scheduling
 
@@ -807,7 +912,7 @@ class Runner:
 
     def turn(self, key, role, prompt, cwd, agent=None):
         """Start or poll one agent turn. Returns its validated reply, or None while it runs."""
-        item = self.state["issues"][key]
+        item = self.state["check"] if key == "goal" else self.state["issues"][key]
         turn = item["turn"]
         if not turn or turn["role"] != role:
             count = item["counts"].get(role, 0) + 1
@@ -824,7 +929,7 @@ class Runner:
                 turn["agent"] = None
             if turn["agent"] is None:
                 turn["agent"] = agent_find(labels) or agent_start(
-                    self.state["profiles"][ROLES[role]], cwd, f"{key} #{item['number']} {turn['name']}", labels,
+                    self.state["profiles"][ROLES[role]], cwd, f"{key} #{item.get('number') or '-'} {turn['name']}", labels,
                     worker_env(self.folder), text)
             elif not agent_reply(agent_log(turn["agent"]), marker)[0]:
                 out(["paseo", "send", turn["agent"], "--no-wait", "--prompt", text], env=paseo_env())
@@ -1067,14 +1172,8 @@ class Runner:
 
     # -- review
 
-    def review_dir(self, key, item):
-        return self.store.root / ".worktrees" / f"review-{self.goal}-{key}-{item['sha'][:12]}"
-
     def on_review(self, key, item, issue):
-        path = self.review_dir(key, item)
-        if not path.exists():
-            run(["git", "worktree", "prune"], cwd=self.store.root)
-            run(["git", "worktree", "add", "-q", "--detach", path, item["sha"]], cwd=self.store.root)
+        path = self.checkout(f"review-{self.goal}-{key}", item["sha"])
         role = "rereview" if item["reviewed_sha"] else "review"
         self.fetch(item)
         base = self.merge_base(item, item["sha"])
@@ -1252,6 +1351,44 @@ class Runner:
         self.move(key, "merged")
 
 
+class Critic(Runner):
+    """One agent turn on a draft, before any goal state exists. Its own state makes the wait resumable."""
+
+    def __init__(self, store, goal, contract):
+        self.store, self.goal, self.folder, self.contract = store, goal, store.dir(goal), contract
+        self.path, self.notices = self.folder / "critique.json", []
+        self.state = read_json(self.path) if self.path.exists() else None
+        previous = self.state["issues"]["contract"] if self.state else None
+        if not self.state or self.state["digest"] != digest(contract):
+            if previous and not self.state["result"]:
+                self.drop_agent(previous)
+            self.state = {"digest": digest(contract), "result": None, "profiles": load_profiles(),
+                          "issues": {"contract": new_check_state(previous)}}
+
+    def save(self):
+        write_json(self.path, self.state)
+
+    def notify(self, ident, text):
+        self.notices.append(text)
+
+    def step(self):
+        item = self.state["issues"]["contract"]
+        if not item["sha"]:
+            run(["git", "fetch", "-q", "origin", self.contract["base"]], cwd=self.store.root)
+            item["sha"] = out(["git", "rev-parse", self.base_ref()], cwd=self.store.root)
+            self.save()
+        path = self.checkout(f"contract-{self.goal}", item["sha"])
+        try:
+            self.state["result"] = self.turn("contract", "critique", render_brief(
+                "critique", repo=self.contract["repo"], cwd=path, sha=item["sha"],
+                contract=json.dumps(self.contract, indent=1, ensure_ascii=False)), path)
+        finally:
+            self.save()
+        if self.state["result"]:
+            run(["git", "worktree", "remove", "--force", path], cwd=self.store.root, check=False)
+        return self.state["result"]
+
+
 # ---------------------------------------------------------------- commands
 
 def cmd_profiles(args, store):
@@ -1285,8 +1422,33 @@ def cmd_draft(args, store):
     write_json(folder / "draft.json", contract)
     return {"goal": contract["goal"], "digest": digest(contract), "issues": len(contract["issues"]),
             "merge_deploys": contract["policy"]["merge_deploys"],
+            "critique": "not needed" if args.amend else critique_status(folder, contract),
             "warnings": [] if contract["policy"]["required_checks"] else
             ["No required CI check is registered: every merge will ask the user. Register one with `policy`."]}
+
+
+def critique_status(folder, contract):
+    path = folder / "critique.json"
+    state = read_json(path) if path.exists() else {}
+    if not state.get("result"):
+        return "required"
+    return "done" if state["digest"] == digest(contract) else "done on an earlier draft"
+
+
+def cmd_critique(args, store):
+    """Let another model check the draft before the user sees it. Run again while it reports running."""
+    folder = store.dir(args.goal)
+    need((folder / "draft.json").exists(), f"no draft for {args.goal}")
+    with lock(folder / "critique.lock"):
+        critic = Critic(store, args.goal, read_json(folder / "draft.json"))
+        deadline = time.time() + args.wait
+        while not critic.state["result"]:
+            critic.notices = []
+            if not critic.step():
+                if time.time() >= deadline:
+                    return {"goal": args.goal, "critique": "running", "notices": critic.notices}
+                time.sleep(min(POLL_SECONDS, max(0, deadline - time.time())))
+        return {"goal": args.goal, "critique": "done", **critic.state["result"]}
 
 
 def parse_contract(source):
@@ -1310,11 +1472,13 @@ def cmd_approve(args, store):
         write_json(folder / "inbox" / f"{time.time_ns()}.json", {"type": "amend", "contract": contract})
         (folder / "draft.json").unlink()
         return {"goal": args.goal, "amended": True, **launch(store, args.goal)}
+    need(critique_status(folder, contract) != "required",
+         f"another model has not checked this contract; run `critique {args.goal}` and show the result to the user")
     write_json(folder / "contract.json", contract)
     write_json(folder / "state.json", {
         "goal": args.goal, "contract_digest": args.digest, "approved_at": now(), "phase": "running", "halted": None,
         "lead": os.environ.get("PASEO_AGENT_ID"), "profiles": load_profiles(), "questions": [], "notified": [],
-        "outbox": [], "issues": {item["key"]: new_issue_state() for item in contract["issues"]}})
+        "check": None, "outbox": [], "issues": {item["key"]: new_issue_state() for item in contract["issues"]}})
     (folder / "draft.json").unlink()
     store.event(args.goal, kind="approved", digest=args.digest)
     return {"goal": args.goal, "approved": True, "digest": args.digest}
@@ -1434,7 +1598,7 @@ def cmd_status(args, store):
                   "recommendation": clip(item["recommendation"], 240)}
                  for item in state["questions"] if item["answer"] is None]
     return {"goal": args.goal, "phase": state["phase"], "halted": state["halted"],
-            "runner": running(store, args.goal), "issues": issues, "questions": questions[:5],
+            "goal_check": (state.get("check") or {}).get("result"), "runner": running(store, args.goal), "issues": issues, "questions": questions[:5],
             "more_questions": max(0, len(questions) - 5)}
 
 
@@ -1446,6 +1610,8 @@ def cmd_report(args, store):
             "minutes": round((datetime.fromisoformat(events[-1]["at"]) - started).total_seconds() / 60),
             "turns": sum(item["kind"] == "turn" for item in events),
             "user_questions": len(state["questions"]), "halted": state["halted"],
+            "goal_check": {name: (state.get("check") or {}).get(name) for name in
+                           ("result", "sha", "criteria", "findings")},
             "issues": {key: {"phase": item["phase"], "issue": item["number"], "pr": item["pr"],
                              "merge_sha": item["merge_sha"], "repairs": item["repairs"], "replans": item["replans"],
                              "criteria": item["criteria"], "base_ci": item.get("base_ci"), "reason": item["reason"],
@@ -1490,6 +1656,9 @@ def main(argv=None):
     draft = commands.add_parser("draft", help="validate a contract and print its digest")
     draft.add_argument("--input", default="-")
     draft.add_argument("--amend", action="store_true")
+    critique = commands.add_parser("critique", help="let another model check the draft before approval")
+    critique.add_argument("goal")
+    critique.add_argument("--wait", type=int, default=CRITIQUE_WAIT, metavar="SECONDS")
     approve = commands.add_parser("approve", help="freeze the draft the user approved")
     approve.add_argument("goal")
     approve.add_argument("--digest", required=True)

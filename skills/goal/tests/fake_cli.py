@@ -36,6 +36,8 @@ def reply(world, agent, prompt):
     if role == "plan":
         value = {"summary": f"PLAN-SECRET-{key}", "files": world["files"].get(key, [f"{key.lower()}.txt"]),
                  "steps": ["edit"], "verify": ["true"], "decisions": [], "contradictions": []}
+    elif role == "critique":
+        value = {"missing_decisions": [], "weak_criteria": [], "contradictions": []}
     elif role == "impl":
         if not act.get("noop"):
             name = act.get("file", world["files"].get(key, [f"{key.lower()}.txt"])[0])
@@ -51,12 +53,15 @@ def reply(world, agent, prompt):
                  "summary": "IMPL-SECRET", "tests": ["true: ok"], "real_check": "ran it", "decisions": [],
                  "question": None}
     else:
-        section = prompt.split("## Acceptance criteria", 1)[1].split("## Decisions", 1)[0]
-        ids = re.findall(r"^- ((?:AC|RISK)-\w+)$", section, re.MULTILINE)
+        brief = next(text for text in reversed(agent["prompts"]) if "## Acceptance criteria" in text)
+        section = brief.split("## Acceptance criteria", 1)[1].split("## Decisions", 1)[0]
+        ids = re.findall(r"^- ((?:AC|RISK|GOAL)-\w+)$", section, re.MULTILINE)
         value = {"sha": head, "verdict": "PASS",
                  "criteria": [{"id": ident, "status": "pass", "evidence": "ran"} for ident in ids],
                  "blocking": [], "nonblocking": [], "decisions": []}
     value.update(act.get("value", {}))
+    for entry in value.get("criteria", []):
+        entry.setdefault("evidence", "ran")
     return "done\n" + json.dumps(value)
 
 

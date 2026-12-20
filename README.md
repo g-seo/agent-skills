@@ -56,14 +56,14 @@ $goal resume <goal-id>
 
 ```text
 ① 대화   에이전트가 조사하고 필요한 결정만 모아서 묻는다
-② 계약   결정, 완료 기준, 이슈(1개 이상)를 보여 주고 한 번 승인받는다
+② 계약   다른 모델이 빠진 결정과 약한 완료 기준을 찾고, 보완한 계약을 한 번 승인받는다
 ③ 배정   실행기가 이슈와 worktree를 만든다. 독립이면 동시에, 의존하거나 같은 파일을 쓰면 차례로
 ④ 계획   planner가 최신 base에서 이슈별 계획을 세운다
 ⑤ 구현   worker가 구현, 테스트, 커밋한다
 ⑥ PR     실행기가 push하고 PR을 만든 뒤 CI를 기다린다
 ⑦ 리뷰   구현에 참여하지 않은 reviewer가 계약과 diff만 보고 판정한다. 실패하면 같은 worker가 고친다
 ⑧ 병합   조건을 모두 채운 PR을 하나씩 병합하고, 기다리던 이슈를 시작한다
-⑨ 보고   결과, 자동 결정, 남은 지적, 롤백 방법을 보고한다
+⑨ 보고   이슈가 둘 이상이면 새 reviewer가 최종 기본 브랜치에서 목표를 확인한 뒤, 결과, 자동 결정, 남은 지적, 롤백 방법을 보고한다
 ⑩ 배포   사용자가 승인하면 저장소 문서의 절차로 배포한다
 ```
 
@@ -78,9 +78,9 @@ $goal resume <goal-id>
 | 프로필 | 역할 | 기본 모델 | 추론 강도 | 모드 |
 | --- | --- | --- | --- | --- |
 | `lead` | 대화, 계약, 보고, 배포 | Gemini 4 Neon | high | auto |
-| `planner` | 이슈별 계획 | Opus 5.5 | high | plan |
+| `planner` | 승인 전 계약 검토, 이슈별 계획 | Opus 5.5 | high | plan |
 | `worker` | 구현, 수리 | GPT-6.2 Sol | medium | auto-review |
-| `reviewer` | 첫 리뷰 | Opus 5.5 | high | auto |
+| `reviewer` | 첫 리뷰, 최종 목표 확인 | Opus 5.5 | high | auto |
 | `re-reviewer` | 수정분 재리뷰 | Opus 5.5 | medium | auto |
 
 [계약 형식과 실행기 동작](skills/goal/references/contract.md)
