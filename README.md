@@ -2,7 +2,7 @@
 
 신규 프로젝트 설계, 기존 프로젝트 유지보수, 오픈소스 기여를 위한 에이전트 스킬 모음이다. Codex CLI와 Claude Code에서 같은 `skills/` 원본을 같은 흐름으로 사용한다.
 
-기존 프로젝트의 작업은 `$goal`로 시작한다. 대략적인 목표를 말하면 에이전트가 필요한 결정만 묻고, 한 번 승인받은 뒤 이슈 생성부터 병합까지 자동으로 진행한다. 배포는 따로 승인받는다.
+기존 프로젝트의 작업은 `$run-goal`로 시작한다. 대략적인 목표를 말하면 에이전트가 필요한 결정만 묻고, 한 번 승인받은 뒤 이슈 생성부터 병합까지 자동으로 진행한다. 배포는 따로 승인받는다.
 
 ## 설치
 
@@ -19,8 +19,8 @@ for dir in ~/.agents/skills ~/.claude/skills; do
 done
 ```
 
-- 요구 사항: Git, Python 3.10 이상, GitHub CLI(`gh auth login`). `$goal`은 Paseo와 아래 프로필이, `$explain-diff`는 Notion MCP가 필요하다. Linux, macOS, WSL에서 동작한다. systemd가 없으면 `$goal`의 실행기를 터미널에서 직접 실행한다.
-- 호출: Codex는 `$skill-name`, Claude Code는 `/skill-name`. 아래 예시는 Codex 표기다. `$goal`과 `$explain-diff`는 직접 호출할 때만 실행된다.
+- 요구 사항: Git, Python 3.10 이상, GitHub CLI(`gh auth login`). `$run-goal`은 Paseo와 아래 프로필이, `$explain-diff`는 Notion MCP가 필요하다. Linux, macOS, WSL에서 동작한다. systemd가 없으면 `$run-goal`의 실행기를 터미널에서 직접 실행한다.
+- 호출: Codex는 `$skill-name`, Claude Code와 Antigravity는 `/skill-name`. 아래 예시는 Codex 표기다. `/goal`은 Claude Code와 Antigravity의 내장 명령이며 이 저장소의 스킬이 아니다. `$run-goal`과 `$explain-diff`는 직접 호출할 때만 실행된다.
 - Codex는 작업할 저장소의 루트에서 실행하고, commit과 worktree 생성 및 `$create-pr`의 `git push -u` 승인 요청을 위한 규칙 파일을 한 번 설치한다. Push와 PR 게시는 `$create-pr`에 대한 명시적 요청이 필요하다.
 
 ```bash
@@ -32,7 +32,7 @@ sed "s|@AGENT_SKILLS@|$PWD|g" templates/codex/agent-workflow.rules > ~/.codex/ru
 
 | Skill | 역할 |
 | --- | --- |
-| `$goal` | 대략적인 목표를 계약으로 합의하고 이슈 생성, 계획, 구현, 리뷰, 병합까지 진행한다. |
+| `$run-goal` | 대략적인 목표를 계약으로 합의하고 이슈 생성, 계획, 구현, 리뷰, 병합까지 진행한다. |
 | `$plan-tasks` | 승인된 Issue나 계획 하나를 순차 Task로 나눈다. |
 | `$execute-tasks` | Task를 하나씩 구현, 검증, commit한다. |
 | `$create-pr` | 검증된 브랜치를 push하고 PR을 만든다. |
@@ -45,14 +45,17 @@ sed "s|@AGENT_SKILLS@|$PWD|g" templates/codex/agent-workflow.rules > ~/.codex/ru
 
 ## 사용 흐름
 
-### 기존 프로젝트: `$goal`
+### 기존 프로젝트: `$run-goal`
 
 Paseo의 `lead` 프로필로 대화를 열고 목표를 말한다.
 
 ```text
-$goal 목록에서 선택한 필터가 새로고침 후에도 유지되게 해줘.
-$goal resume <goal-id>
+$run-goal 목록에서 선택한 필터가 새로고침 후에도 유지되게 해줘.
+$run-goal 기존 이슈 #12, #13, #14를 분배해서 처리해줘.
+$run-goal resume <goal-id>
 ```
+
+기존 이슈는 새로 만들지 않고 재사용한다. 리드가 본문과 댓글을 읽어 완료 기준, 결정, 제외 범위, 의존 관계를 계약에 옮기고 처리 순서를 정한다. 작업자는 이슈가 아니라 계약만 보므로, 승인 전에 빠진 내용이 없는지 확인한다. 질문에는 `lead` 세션에서 답하고, 권한 요청만 해당 작업 세션에서 처리한다.
 
 ```text
 ① 대화   에이전트가 조사하고 필요한 결정만 모아서 묻는다
@@ -83,7 +86,7 @@ $goal resume <goal-id>
 | `reviewer` | 첫 리뷰, 최종 목표 확인 | Opus 5.5 | high | auto |
 | `re-reviewer` | 수정분 재리뷰 | Opus 5.5 | medium | auto |
 
-[계약 형식과 실행기 동작](skills/goal/references/contract.md)
+[계약 형식과 실행기 동작](skills/run-goal/references/contract.md)
 
 ### 기존 이슈를 수동으로 처리
 
@@ -127,7 +130,7 @@ $create-pr
 ```
 
 - 어기면 치명적인 결정만 한 줄씩 기록한다. 진행 상황이나 일반 스타일 규칙은 기록하지 않는다.
-- `$goal`과 `$plan-tasks`는 요청이나 계획이 항목과 모순되면 멈추고 묻는다. `$execute-tasks`는 위험한 실패나 새 결정을 발견하면 항목을 제안한다.
+- `$run-goal`과 `$plan-tasks`는 요청이나 계획이 항목과 모순되면 멈추고 묻는다. `$execute-tasks`는 위험한 실패나 새 결정을 발견하면 항목을 제안한다.
 - 항목은 그 결정을 만든 Issue 브랜치에서 사용자 승인 후 추가, 변경, 삭제되고 코드와 함께 병합된다. 대체된 항목은 지운다.
 - 규칙: [decisions.md](skills/execute-tasks/references/decisions.md). 항목이 20개를 넘으면 별도 저장소로 옮길지 검토한다.
 
@@ -137,7 +140,7 @@ $create-pr
 
 ## 규칙
 
-- Issue 생성·닫기, push, PR 생성, 댓글, merge에는 사용자 승인이 필요하다. `$goal`은 승인된 계약 범위에서 병합까지 진행하며, 배포는 포함하지 않는다.
+- Issue 생성·닫기, push, PR 생성, 댓글, merge에는 사용자 승인이 필요하다. `$run-goal`은 승인된 계약 범위에서 병합까지 진행하며, 배포는 포함하지 않는다.
 - 계획 스킬은 코드를 구현하지 않는다.
 - 사용자의 작업을 자동으로 reset, clean, stash하지 않는다.
 - 스킬이 사용자에게 하는 설명, 질문, 승인 요청, 보고는 한국어로, GitHub에 게시하는 제목과 본문은 영어로 쓴다.

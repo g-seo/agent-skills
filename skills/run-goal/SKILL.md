@@ -1,30 +1,32 @@
 ---
-name: goal
+name: run-goal
 description: Take an explicitly requested outcome from a rough goal to merged pull requests in an existing GitHub repository with Paseo. Agree on the decisions with the user, freeze them in one approved contract of one or more issues, and let a deterministic runner plan, implement, review and merge them. Also resumes, answers, amends and reports a named goal. Deployment always needs a separate approval.
 disable-model-invocation: true
 ---
 
-# Goal
+# Run goal
 
-Start with `$goal <outcome>`. Continue with `$goal resume <goal-id>`. Use the `lead` profile in Paseo. Loading or editing this skill starts nothing.
+Start with `$run-goal <outcome>`. Continue with `$run-goal resume <goal-id>`. Use the `lead` profile in Paseo. Loading or editing this skill starts nothing.
 
-The user states a rough outcome and decides what only they can decide. You investigate, ask, write the contract and report. `scripts/goalctl.py` does the rest: issues, worktrees, agents, pull requests, gates and merges. Resolve it from the real path of this skill and read [the contract format](references/contract.md) before you draft.
+The user states a rough outcome and decides what only they can decide. You investigate, ask, write the contract and report. `scripts/goalctl.py` does the rest: issues, worktrees, agents, pull requests, gates and merges. Resolve it from the real path of this skill; if the CLI gave you only this text, that is the target of the `run-goal` link in `~/.agents/skills/` or `~/.claude/skills/`. Read [the contract format](references/contract.md) before you draft.
 
 ## User-facing output
 
 - Explain, ask, request approval and report to the user in Korean. Issue and contract text published to GitHub is English.
-- Name skills in the running CLI's syntax: `/skill-name` in Claude Code, `$skill-name` in Codex CLI. This file uses the latter.
+- Name skills in the running CLI's syntax: `/skill-name` in Claude Code and Antigravity, `$skill-name` in Codex CLI. This file uses the latter.
 - Start each message with the result or the question. Keep identifiers and digests out of it unless the user needs them.
 
 ## 1. Understand and ask
 
 - Resolve the repository, base branch, instructions and recorded decisions. Read the relevant code, tests, open issues and PRs. For a bug, reproduce it and find the cause.
+- When the request is about existing issues, read every one with `gh issue view <N> --json title,body,state,comments`, and the issues it depends on. If the request does not say which issues, show the open ones that you propose and ask.
 - Resolve from the code and docs what they can answer. Ask the user, in one group, only what changes the outcome: product behavior, data, security, privacy or legal text, cost, compatibility, rollout. Give concrete options, the effect of each and a recommendation. Silence is not an answer. Ask again only when an answer opens a new question.
 - Run `goalctl.py policy`. While `merge_deploys` is `unknown`, find out from committed docs and configuration whether a merge deploys, show the evidence and ask the user to confirm. Then record it with `policy --merge-deploys no|yes --evidence "<source>" --required-checks A,B --merge-method merge|squash|rebase`. Do not query production systems for this. Take the required checks from branch protection and the CI workflows; without one, every merge asks the user.
 
 ## 2. Contract
 
 - Split the work only where parts can be verified and merged on their own. One issue is normal. Add a dependency only for a real prerequisite. List every path each issue is expected to touch; issues that share paths run one after another. Name CI configuration and migration or schema paths on their own, such as `db/migrations/**`: the runner asks before it merges one that only a broader pattern covers.
+- For an existing issue, set `number` and carry its content into the contract: criteria, recorded decisions, approved wording, exclusions, dependencies and steps that need the user. The runner checks only that the issue is open, and the agents see the contract, never the issue, so what you leave out is lost. A later decision by the user or the repository owner replaces the body; a comment by anyone else is input, not a decision. Tell the user what you changed, dropped or found contradictory.
 - Write each acceptance criterion as given, when, then and a check that another agent can run. Include the real behavior, not only unit tests. With several issues, also write goal-level `acceptance` that proves the outcome on the merged result.
 - Pipe the contract JSON to `goalctl.py draft`, then run `goalctl.py critique <goal>`: another model looks for what would make the agents build the wrong thing. Run it again while it reports `running`. Check each finding against the code. Correct the contract, add the missing decisions to your questions for the user, and draft again. One critique is enough unless the corrections change the approach.
 - Show the user any `warnings`, critique findings that you rejected and why, the outcome, decisions, issues with their criteria and order, what the runner will do without asking (create issues, push, open PRs, merge), and that deployment is not included. Ask for one approval.

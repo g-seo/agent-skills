@@ -24,8 +24,8 @@
 
 ## Single and Parallel Execution
 - One issue = one worktree = one writer. Manual parallelism means more terminals (Codex CLI, Claude Code, or both), each running a different issue.
-- Only an explicitly invoked `$goal` starts agents. Its runner (`skills/goal/scripts/goalctl.py`) gives each issue one worker session and starts separate planner and reviewer sessions from the Paseo agent profiles; models never coordinate, wait for or message other agents. Other skills do not spawn agents.
-- Keep state, waiting, gates and remote writes in the runner, and keep judgment in the briefs under `skills/goal/references/briefs/`. A change to a gate needs a test that fails without it.
+- Only an explicitly invoked `$run-goal` starts agents. Its runner (`skills/run-goal/scripts/goalctl.py`) gives each issue one worker session and starts separate planner and reviewer sessions from the Paseo agent profiles; models never coordinate, wait for or message other agents. Other skills do not spawn agents.
+- Keep state, waiting, gates and remote writes in the runner, and keep judgment in the briefs under `skills/run-goal/references/briefs/`. A change to a gate needs a test that fails without it.
 - Unit skills stay usable on their own, outside a goal.
 - Issue-scoped skills resolve their location with `taskctl.py workspace get` instead of the current checkout or branch.
 - Run Git with the target worktree as the working directory and no options before the subcommand (no `git -C`). Call `taskctl.py` by its resolved real path. Codex allowlist rules in `templates/codex/agent-workflow.rules` match exact command prefixes.

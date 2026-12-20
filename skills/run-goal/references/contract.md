@@ -31,7 +31,7 @@ Pipe it to `goalctl.py draft` (no file needed). All fields are required unless n
 
 - `open_questions` must be empty. `deploy` must be false. `merge: false` asks before each merge.
 - Top-level `acceptance` proves the outcome of the whole goal. It is required with two or more issues and optional with one.
-- `number` reuses an existing open issue; otherwise the runner creates one.
+- `number` reuses an existing open issue; otherwise the runner creates one. The runner does not read or edit the text of an existing issue, and agents have no GitHub login: put everything they need from it in `summary`, `acceptance`, `out_of_scope`, `depends_on` and `decisions`.
 - `touches` accepts paths, globs, directories ending in `/` and `shared:<name>` for a shared resource such as a migration sequence.
 - `approve` refuses a first contract until `critique` has returned a result for a draft of this goal. A corrected draft needs no second critique, and neither does an amendment.
 - Ids that start with `RISK-` are reserved for the runner.
