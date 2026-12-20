@@ -17,8 +17,8 @@ Work in `{{cwd}}`, a throwaway checkout of `{{base}}`. First run `pwd` and `git 
 {{merged}}
 
 ## Review
-1. Run each criterion's check yourself on the real program, through the path a user takes. Status is `pass` only with a result you observed, `fail` with a result that contradicts it, and `unverified` when it could not be run; give the reason.
-2. Run the repository's test suite once.
+1. Run each criterion's check yourself on the real program, through the path a user takes. Status is `pass` only with a result you observed, `fail` with a result that contradicts it, and `unverified` when it could not be run; give the reason. One run may prove several criteria. Do not wait out a fixed delay, such as pacing or a retry wait, that is not itself under test: shorten it in this checkout or inject a clock.
+2. CI checks that already passed on this content: {{ci}}. Do not repeat what they run, such as the full test suite; for a criterion that asks only for that, give status `pass` with evidence `CI: <check> runs <command>`. If this says `none`, run the test suite once.
 3. Look for defects between the merged changes: one part that does not use, or breaks, another part. `blocking` is only for a reproducible defect that keeps the goal from being met.
 
 `PASS` requires every criterion `pass` and no blocking item. Reply with exactly one JSON object and nothing else:

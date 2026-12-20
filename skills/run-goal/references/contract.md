@@ -30,7 +30,9 @@ Pipe it to `goalctl.py draft` (no file needed). All fields are required unless n
 ```
 
 - `open_questions` must be empty. `deploy` must be false. `merge: false` asks before each merge.
-- Top-level `acceptance` proves the outcome of the whole goal. It is required with two or more issues and optional with one.
+- Top-level `acceptance` proves the outcome of the whole goal on the merged result. It is required with two or more issues. With one issue, leave it out: the review checks the issue's criteria before the merge, and nothing else is merged with it.
+- A `check` is a targeted command that ends in about a minute. Three or more agents run it. Do not name the full test suite, a full build or anything else that the required CI checks run: they already gate every merge.
+- When the change adds a fixed delay, such as pacing or a retry wait, ask in the criterion for a way to shorten it, or every check waits for it.
 - `number` reuses an existing open issue; otherwise the runner creates one. The runner does not read or edit the text of an existing issue, and agents have no GitHub login: put everything they need from it in `summary`, `acceptance`, `out_of_scope`, `depends_on` and `decisions`.
 - `touches` accepts paths, globs, directories ending in `/` and `shared:<name>` for a shared resource such as a migration sequence.
 - `approve` refuses a first contract until `critique` has returned a result for a draft of this goal. A corrected draft needs no second critique, and neither does an amendment.
@@ -45,15 +47,19 @@ Pipe it to `goalctl.py draft` (no file needed). All fields are required unless n
 | setup | Issue, worktree, lease, latest base | `plan` |
 | plan | `planner`, read only, new session | `implement`, or a question |
 | implement | `worker`, the only writer; repairs return to the same session | `publish` |
-| publish | Push and PR | `ci` |
-| ci | Required checks pass on the exact commit | `review`, or repair with the log |
-| review | `reviewer` with the contract and diff only; later rounds by a new `re-reviewer` with the delta, open claims and affected criteria | `merge`, or repair |
+| publish | Push and PR | `review` |
+| review | `reviewer` with the contract and diff only, while CI runs; later rounds by a new `re-reviewer` with the delta, open claims and affected criteria | `ci`, or repair, which includes a CI check that is already red |
+| ci | Required checks pass on the exact commit | `merge`, or repair with the log |
 | merge | One at a time | `verify` |
 | verify | No deployment trace on the merge commit, and its CI finished | `merged` |
 
 Merge needs all of: PR head equals the reviewed commit, required checks pass on it, every criterion and runner check `pass`, no blocking finding, no conflict and an unchanged contract. The user must also allow the merge when `merge_deploys` is not `no`, no required check is registered, or the diff changes CI configuration, a migration or a schema that `touches` does not name. When the base changed the same files, the branch takes the base and passes CI and review again.
 
-When CI on the merge commit fails, remaining merges and new issues pause and the user is asked. When the repository runs no CI on the base branch, the report says `base_ci: not run`; the combined result of changes to different files is then untested.
+When CI on the merge commit fails, remaining merges and new issues pause and the user is asked. When the repository runs no CI on the base branch, the report says `base_ci: not run`; the combined result of changes to different files is then untested. The runner does not wait for the base CI when it would only repeat the PR: the merge left exactly the content of the reviewed commit, every PR check passed on it without a skip, and no other workflow started. `base_ci` then says so.
+
+## Time
+
+An ordinary issue should merge about 30 minutes after approval. Planning, CI and the merge take about 10 of them in a repository with five minutes of CI, and each further review round adds one CI run. `report` gives the minutes of each issue by phase; `ci` there is only the wait that is left after the review. The runner reports an agent turn that runs for over 30 minutes.
 
 Runner checks come from the diff, not from what agents report. The reviewer must give each one a status, and a missing status blocks.
 

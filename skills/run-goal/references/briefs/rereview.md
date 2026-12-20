@@ -25,7 +25,8 @@ The runner found these in the diff. Report each one in `criteria` with its id, l
 
 ## Review
 1. For each claim, run its scenario. If it still happens, it is blocking.
-2. Run the check of each criterion listed above and report its status. Add another criterion only if this diff breaks it.
+2. Run the check of each criterion listed above and report its status. Add another criterion only if this diff breaks it. Do not wait out a fixed delay, such as pacing or a retry wait, that is not itself under test: shorten it in this checkout or inject a clock.
+   CI checks that gate the merge: {{ci}}. They run on `{{sha}}` now, and the runner does not merge unless they pass. Do not run the full test suite or a full build that they run. For a criterion, or a part of one, that asks only for that, confirm in the CI configuration that the check runs it and give status `pass` with evidence `CI: <check> runs <command>`. If this says `none`, run the test suite once.
 3. Look for defects that this diff adds. Existing problems, style and optional improvements are `nonblocking`.
 
 `PASS` requires every listed criterion and runner check `pass` and no blocking item. Reply with exactly one JSON object and nothing else:

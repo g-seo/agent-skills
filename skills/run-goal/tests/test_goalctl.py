@@ -25,6 +25,7 @@ def load(name, path):
 g, fake = load("goalctl", GOALCTL), load("fake_cli", FAKE)
 REAL_RUN = g.run
 PASS = [{"name": "ci", "status": "COMPLETED", "conclusion": "SUCCESS"}]
+RUNNING = [{"name": "ci", "status": "IN_PROGRESS", "conclusion": ""}]
 FAIL = [{"name": "ci", "status": "COMPLETED", "conclusion": "FAILURE",
          "detailsUrl": "https://github.com/o/r/actions/runs/7/job/8"}]
 
@@ -76,7 +77,7 @@ class Base(unittest.TestCase):
         self.git("remote", "set-head", "origin", "main")
         self.world = {"agents": [], "lead": [], "issues": [], "prs": [], "merged": [], "calls": [], "script": {},
                       "files": {}, "checks": {"*": PASS}, "deployments": [], "suites": [["github-actions", 2]],
-                      "base_checks": [["ci", "success"]],
+                      "base_checks": [["ci", "success"]], "flows": {"push": [1], "pull_request": [1]},
                       "remote": str(self.remote)}
         self.put()
         self.store = g.Store(self.repo)
@@ -321,16 +322,49 @@ class Review(Base):
         self.assertEqual(self.world["merged"], [])
 
 
+    def test_review_runs_while_ci_runs_and_its_findings_do_not_wait_for_ci(self):
+        self.begin(contract(), {"A/review-1": {"value": self.BLOCK}}, checks={"*": RUNNING})
+        self.drive(until=lambda: self.phase("A") == "ci")
+        self.assertIn("BOOM", self.agents("impl")[0]["prompts"][1])
+        self.assertEqual((len(self.agents("rereview")), self.pull()["merged"]), (1, []))
+        self.change(checks={"*": PASS})
+        self.drive()
+        self.assertEqual(self.phase("A"), "merged")
+
+    def test_red_ci_joins_the_repair_of_a_failed_review(self):
+        self.begin(contract(), {"A/review-1": {"value": self.BLOCK}}, checks={"*": PASS, "A@2": FAIL})
+        self.drive()
+        worker, = self.agents("impl")
+        self.assertEqual((self.phase("A"), len(worker["prompts"])), ("merged", 2))
+        self.assertIn("BOOM", worker["prompts"][1])
+        self.assertIn("FAILED-LOG-TAIL", worker["prompts"][1])
+
+    def test_network_error_after_the_review_does_not_repeat_it(self):
+        self.begin(contract())
+        self.drive(until=lambda: self.agents("review"))
+        self.change(fail=["gh pr"])
+        self.tick()
+        self.assertEqual((self.phase("A"), self.state()["issues"]["A"]["errors"]), ("review", 1))
+        self.change(fail=[])
+        later = g.time.time() + 600
+        with mock.patch.object(g.time, "time", lambda: later):
+            self.drive()
+        self.assertEqual((self.phase("A"), len(self.agents("review"))), ("merged", 1))
+
+
 class Gates(Base):
-    def test_ci_failure_is_repaired_with_its_log(self):
-        self.begin(contract(), checks={"*": PASS, "A@1": FAIL})
+    def test_ci_failure_is_repaired_with_its_log_and_the_repair_is_reviewed(self):
+        self.begin(contract(), checks={"*": PASS, "A@3": FAIL})
         self.drive()
         self.assertEqual(self.phase("A"), "merged")
         self.assertIn("FAILED-LOG-TAIL", self.agents("impl")[0]["prompts"][1])
+        again, = self.agents("rereview")
+        self.assertIn("- none beyond the claims", again["prompts"][0])
+        item = self.state()["issues"]["A"]
+        self.assertEqual(item["passed_sha"], self.world["prs"][0]["head"])
 
     def test_missing_or_pending_required_check_waits(self):
-        pending = [{"name": "ci", "status": "IN_PROGRESS", "conclusion": ""}]
-        for checks in ([], pending, [{"name": "lint", "status": "COMPLETED", "conclusion": "SUCCESS"}],
+        for checks in ([], RUNNING, [{"name": "lint", "status": "COMPLETED", "conclusion": "SUCCESS"}],
                        [{"name": "ci", "status": "COMPLETED", "conclusion": "SKIPPED"}]):
             with self.subTest(checks=checks):
                 self.doCleanups()
@@ -339,7 +373,7 @@ class Gates(Base):
                 for _ in range(15):
                     self.assertTrue(self.tick())
                 self.assertEqual(self.phase("A"), "ci")
-                self.assertEqual(self.agents("review"), [])
+                self.assertEqual(self.pull()["merged"], [])
 
     def test_cancelled_ci_asks_instead_of_changing_code(self):
         self.begin(contract(), checks={"*": [{"name": "ci", "status": "COMPLETED", "conclusion": "CANCELLED"}]})
@@ -347,8 +381,8 @@ class Gates(Base):
         self.assertEqual(self.phase("A"), "question")
         self.assertEqual(len(self.agents("impl")[0]["prompts"]), 1)
 
-    def test_ci_that_turns_red_after_review_blocks_the_merge(self):
-        self.begin(contract(), checks={"*": PASS, "A@2": FAIL})
+    def test_ci_that_turns_red_before_the_merge_blocks_it(self):
+        self.begin(contract(), checks={"*": PASS, "A@4": FAIL})
         self.drive()
         self.assertEqual(self.phase("A"), "question")
         self.assertEqual(self.world["merged"], [])
@@ -372,7 +406,7 @@ class Gates(Base):
 
     def test_retry_of_another_merge_problem_does_not_approve_the_merge(self):
         g.write_json(self.store.base / "goal-policy.json", {**g.DEFAULT_POLICY, "settle_seconds": 0})
-        self.begin(contract(), checks={"*": PASS, "A@2": FAIL})
+        self.begin(contract(), checks={"*": PASS, "A@4": FAIL})
         self.drive()
         self.assertIsNone(self.state()["questions"][0]["grant"])
         self.answer("Q1", "--allow")
@@ -448,13 +482,38 @@ class BaseBranch(Base):
             with self.subTest(world=world):
                 self.doCleanups()
                 self.setUp()
-                self.begin(contract(issue("A"), issue("B", depends_on=["A"])), **world)
+                self.begin(contract(issue("A"), issue("B", depends_on=["A"])),
+                           flows={"push": [1, 2], "pull_request": [1]}, **world)
                 for _ in range(20):
                     self.assertTrue(self.tick())
                 self.assertEqual([self.phase("A"), self.phase("B")], ["verify", "waiting"])
                 self.change(base_checks=[["ci", "success"]], suite_status="completed")
                 self.drive()
                 self.assertEqual([self.phase("A"), self.phase("B")], ["merged", "merged"])
+
+    def test_base_checks_that_only_repeat_the_pr_are_not_awaited(self):
+        self.begin(contract(), base_checks=[["ci", None]], suite_status="in_progress")
+        self.drive()
+        self.assertEqual(self.phase("A"), "merged")
+        self.assertIn("same content", self.call("report", "demo-goal")["issues"]["A"]["base_ci"])
+
+    def test_base_checks_that_may_add_something_are_awaited(self):
+        skipped = [{"name": "deploy", "status": "COMPLETED", "conclusion": "SKIPPED"}]
+        cases = {"workflow": {"flows": {"push": [1, 2], "pull_request": [1]}},
+                 "no workflow yet": {"flows": {"push": [], "pull_request": [1]}},
+                 "skipped job": {"checks": {"*": PASS + skipped}},
+                 "other check": {"base_checks": [["ci", None], ["deploy", None]]}, "other content": {}}
+        for name, world in cases.items():
+            with self.subTest(name):
+                self.doCleanups()
+                self.setUp()
+                self.begin(contract(), **{"base_checks": [["ci", None]], **world})
+                if name == "other content":
+                    self.drive(until=lambda: self.phase("A") == "merge")
+                    BaseChanges.push_main(self, "other.txt", "x\n")
+                for _ in range(12):
+                    self.assertTrue(self.tick())
+                self.assertEqual(self.phase("A"), "verify")
 
     def test_base_without_checks_is_reported_and_does_not_block(self):
         self.begin(contract(), base_checks=[])
@@ -640,6 +699,24 @@ class GoalCheck(Base):
         del value["acceptance"]
         self.assertIn("goal.acceptance", self.call("draft", stdin=json.dumps(value), ok=False))
 
+    def test_one_issue_is_proven_by_its_own_review(self):
+        criteria = contract(*self.PAIR)["acceptance"]
+        self.assertIn("two or more", self.call("draft", stdin=json.dumps(contract(acceptance=criteria)), ok=False))
+        self.begin(contract(acceptance=[]))
+        self.drive()
+        self.assertEqual((self.agents("goal"), self.state()["check"]["result"]), ([], "not needed"))
+
+    def test_agents_know_which_tests_ci_already_runs(self):
+        for base_checks, known in ([["ci", "success"]], True), ([], False):
+            with self.subTest(base_checks=base_checks):
+                self.doCleanups()
+                self.setUp()
+                self.begin(contract(*self.PAIR), base_checks=base_checks)
+                self.drive()
+                for name in ("plan", "impl", "review"):
+                    self.assertIn("gate the merge: `ci`.", self.agents(name)[0]["prompts"][0])
+                self.assertIn(f"on this content: {'`ci`' if known else 'none'}.", self.agents("goal")[0]["prompts"][0])
+
     def test_final_base_is_checked_by_a_new_reviewer(self):
         self.begin(contract(*self.PAIR))
         self.drive()
@@ -690,8 +767,9 @@ class GoalCheck(Base):
             with self.subTest(choice=choice):
                 self.doCleanups()
                 self.setUp()
-                self.begin(contract(issue("A"), acceptance=contract(*self.PAIR)["acceptance"]),
-                           base_checks=[["ci", "failure"]])
+                self.begin(contract(*self.PAIR))
+                self.drive(until=lambda: self.phase("B") == "merge")
+                self.change(base_checks=[["ci", "failure"]])
                 self.drive()
                 self.assertEqual((self.agents("goal"), self.state()["phase"]), ([], "running"))
                 self.answer("Q1", choice)
@@ -1027,6 +1105,12 @@ class Contracts(Base):
 
 
 class Output(Base):
+    def test_report_shows_where_the_time_went(self):
+        events = [{"kind": "phase", "issue": key, "to": phase, "at": f"2026-12-20T12:{minute}:00+00:00"}
+                  for key, phase, minute in (("A", "review", "00"), ("B", "plan", "01"), ("A", "implement", "03"),
+                                             ("A", "review", "10"), ("A", "ci", "11"), ("A", "merge", "15"))]
+        self.assertEqual(g.phase_minutes(events, "A"), {"review": 4.0, "implement": 7.0, "ci": 4.0})
+
     def test_outputs_stay_small(self):
         value = contract(*[issue(f"K{index}") for index in range(8)])
         self.begin(value)
@@ -1047,6 +1131,8 @@ class Output(Base):
         self.drive()
         report = self.call("report", "demo-goal")
         self.assertTrue(report["issues"]["A"]["rollback"].startswith("git revert -m 1 "))
+        self.assertEqual(list(report["issues"]["A"]["minutes"]),
+                         ["setup", "plan", "implement", "publish", "review", "ci", "merge", "verify"])
         result = self.call("cleanup", "demo-goal")
         self.assertEqual((result["agents_archived"], len(result["worktrees_removed"])), (3, 1))
         self.assertTrue(all(agent["archived"] for agent in self.pull()["agents"]))
