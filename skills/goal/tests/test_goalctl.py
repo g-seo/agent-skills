@@ -73,6 +73,7 @@ class Base(unittest.TestCase):
         self.git("remote", "set-head", "origin", "main")
         self.world = {"agents": [], "lead": [], "issues": [], "prs": [], "merged": [], "calls": [], "script": {},
                       "files": {}, "checks": {"*": PASS}, "deployments": [], "suites": [["github-actions", 2]],
+                      "base_checks": [["ci", "success"]],
                       "remote": str(self.remote)}
         self.put()
         self.store = g.Store(self.repo)
@@ -409,6 +410,159 @@ class Gates(Base):
         self.assertIsNone(self.state()["halted"])
 
 
+class BaseBranch(Base):
+    def test_red_base_after_a_merge_pauses_the_rest(self):
+        for value in ("failure", "cancelled"):
+            for choice, expected in (("--allow", "merged"), ("--deny", "stopped")):
+                with self.subTest(value=value, choice=choice):
+                    self.doCleanups()
+                    self.setUp()
+                    self.begin(contract(issue("A"), issue("B", depends_on=["A"])), base_checks=[["ci", value]])
+                    self.drive()
+                    self.assertEqual([self.phase("A"), self.phase("B")], ["merged", "waiting"])
+                    self.assertIn("main CI did not pass", self.state()["halted"])
+                    self.assertEqual(len(self.state()["questions"]), 1)
+                    self.change(base_checks=[["ci", "success"]])
+                    self.answer("Q1", choice)
+                    self.drive()
+                    self.assertEqual(self.phase("B"), expected)
+
+    def test_running_base_checks_hold_the_dependent(self):
+        for world in ({"base_checks": [["ci", None]]}, {"suite_status": "in_progress"}):
+            with self.subTest(world=world):
+                self.doCleanups()
+                self.setUp()
+                self.begin(contract(issue("A"), issue("B", depends_on=["A"])), **world)
+                for _ in range(20):
+                    self.assertTrue(self.tick())
+                self.assertEqual([self.phase("A"), self.phase("B")], ["verify", "waiting"])
+                self.change(base_checks=[["ci", "success"]], suite_status="completed")
+                self.drive()
+                self.assertEqual([self.phase("A"), self.phase("B")], ["merged", "merged"])
+
+    def test_base_without_checks_is_reported_and_does_not_block(self):
+        self.begin(contract(), base_checks=[])
+        self.drive()
+        report = self.call("report", "demo-goal")["issues"]["A"]
+        self.assertEqual((report["phase"], report["base_ci"]), ("merged", "not run: ci"))
+
+    def test_each_goal_wide_pause_needs_its_own_answer(self):
+        self.begin(contract(issue("A"), issue("B", depends_on=["A"])), base_checks=[["ci", "failure"]],
+                   deployments=[{"environment": "production"}])
+        self.drive()
+        self.assertEqual(len(self.state()["questions"]), 2)
+        self.change(base_checks=[["ci", "success"]], deployments=[])
+        self.answer("Q1", "--allow")
+        self.drive()
+        self.assertEqual(self.phase("B"), "waiting")
+        self.assertIn("main CI did not pass", self.state()["halted"])
+        self.answer("Q2", "--allow")
+        self.drive()
+        self.assertEqual(self.phase("B"), "merged")
+
+
+class DiffRisks(Base):
+    def seed(self, name, text):
+        path = self.repo / name
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(text)
+        self.git("add", "-A")
+        self.git("commit", "-qm", "seed")
+        self.git("push", "-q", "origin", "HEAD:main")
+
+    def test_repository_without_required_checks_asks_before_the_merge(self):
+        policy = g.read_json(self.store.base / "goal-policy.json")
+        g.write_json(self.store.base / "goal-policy.json", {**policy, "required_checks": []})
+        self.assertTrue(self.call("draft", stdin=json.dumps(contract()))["warnings"])
+        self.begin(contract())
+        self.drive()
+        self.assertEqual((self.phase("A"), self.world["merged"]), ("question", []))
+        self.assertIn("no required CI check", self.state()["questions"][0]["text"])
+        self.answer("Q1", "--allow")
+        self.drive()
+        self.assertEqual(self.phase("A"), "merged")
+
+    def test_ci_and_data_paths_outside_the_contract_need_the_user(self):
+        for name in (".github/workflows/ci.yml", "db/migrations/2.sql"):
+            folder = name.rsplit("/", 1)[0]
+            for touches, asked in (["**"], True), ([f"{folder}/**"], False):
+                with self.subTest(name=name, touches=touches):
+                    self.doCleanups()
+                    self.setUp()
+                    self.begin(contract(issue("A", touches=touches)), files={"A": [name]})
+                    self.drive()
+                    self.assertEqual(self.phase("A"), "question" if asked else "merged")
+                    if asked:
+                        self.assertEqual(self.world["merged"], [])
+                        self.assertIn(name, self.state()["questions"][0]["text"])
+                        self.answer("Q1", "--allow")
+                        self.drive()
+                        self.assertEqual(self.phase("A"), "merged")
+
+    def test_reviewer_must_pass_each_runner_check(self):
+        silent = {"value": {"criteria": [{"id": "AC-1", "status": "pass"}, {"id": "AC-2", "status": "pass"}]}}
+        self.begin(contract(), {"A/impl-1": {"file": "src/authGuard.py"}, "A/review-1": silent})
+        self.drive()
+        prompt = self.agents("review")[0]["prompts"][0]
+        self.assertIn("- RISK-GUARD\n", prompt)
+        self.assertIn("- RISK-SCOPE\n", prompt)
+        self.assertIn("RISK-GUARD is unverified", self.agents("impl")[0]["prompts"][1])
+        self.assertEqual(len(self.agents("rereview")), 1)
+        self.assertEqual(self.phase("A"), "merged")
+
+    def test_lost_tests_are_flagged_without_any_report(self):
+        cases = ({"delete": "tests/test_a.py"}, {"file": "tests/test_a.py", "content": "@unittest.skip('x')\n"},
+                 {"file": "tests/test_new.py", "content": "it.only('x')\n"})
+        for act in cases:
+            with self.subTest(act=act):
+                self.doCleanups()
+                self.setUp()
+                self.seed("tests/test_a.py", "def test_a(): assert 1\n")
+                self.begin(contract(issue("A", touches=["a.txt", "tests/**"])), {"A/impl-1": act})
+                self.drive()
+                self.assertIn("- RISK-TESTS\n", self.agents("review")[0]["prompts"][0])
+                self.assertEqual(self.phase("A"), "merged")
+
+    def test_added_test_is_not_flagged(self):
+        self.seed("tests/test_a.py", "def test_a(): assert 1\n")
+        self.begin(contract(issue("A", touches=["tests/"])),
+                   {"A/impl-1": {"file": "tests/test_a.py", "content": "def test_b(): assert 2\n"}})
+        self.drive()
+        self.assertNotIn("- RISK-", self.agents("review")[0]["prompts"][0])
+
+    def test_passed_check_returns_only_when_a_repair_touches_its_paths(self):
+        fail = {"value": {"verdict": "FAIL", "blocking": [{"path": "a.txt", "line": 1, "scenario": "bad"}]}}
+        for repaired, again in (("a.txt", False), ("auth.py", True)):
+            with self.subTest(repaired=repaired):
+                self.doCleanups()
+                self.setUp()
+                self.begin(contract(issue("A", touches=["a.txt", "auth.py"])),
+                           {"A/impl-1": {"file": "auth.py"}, "A/review-1": fail, "A/impl-2": {"file": repaired}})
+                self.drive()
+                self.assertEqual("- RISK-GUARD\n" in self.agents("rereview")[0]["prompts"][0], again)
+                self.assertEqual(self.phase("A"), "merged")
+
+    def test_failed_check_is_dropped_when_the_repair_removes_its_cause(self):
+        fail = {"value": {"verdict": "FAIL", "criteria": [
+            {"id": "AC-1", "status": "pass"}, {"id": "AC-2", "status": "pass"}, {"id": "RISK-SCOPE", "status": "fail"}]}}
+        self.begin(contract(), {"A/impl-1": {"file": "extra.txt"}, "A/review-1": fail,
+                                "A/impl-2": {"delete": "extra.txt"}})
+        self.drive()
+        self.assertEqual(self.phase("A"), "merged")
+        self.assertNotIn("RISK-SCOPE", self.state()["issues"]["A"]["criteria"])
+        self.assertEqual(len(self.agents("rereview")), 1)
+
+    def test_path_rules(self):
+        for pattern, path, expected in (("src/", "src/a.py", True), ("src/*.py", "src/a.js", False),
+                                        ("**/a.py", "a.py", True), ("app/[id]/**", "app/[id]/page.tsx", True),
+                                        ("app/[id].tsx", "app/[id].tsx", True), ("src/a.py", "src/a.pyc", False)):
+            self.assertEqual(g.covered(pattern, path), expected, (pattern, path))
+        for path, expected in (("src/authGuard.ts", True), ("src/HTTPAuth.go", True), ("src/author.py", False),
+                               ("docs/auth.md", False), ("tests/test_auth.py", False)):
+            self.assertEqual(g.guarded(path), expected, path)
+        self.assertEqual(g.undeclared(["a.txt"], ["tests/migrations/1.py", "docs/migrations/1.md"]), [])
+
+
 class Decisions(Base):
     CRITICAL = {"category": "privacy_legal", "question": "Store the address?", "options": ["yes", "no"],
                 "recommendation": "no"}
@@ -701,7 +855,8 @@ class Contracts(Base):
         bad = [dict(open_questions=["?"]), dict(issues=[]), dict(goal="Bad Goal"), dict(extra=1),
                dict(issues=[issue("A", depends_on=["B"]), issue("B", depends_on=["A"])]),
                dict(issues=[issue("A", depends_on=["Z"])]), dict(issues=[issue("A"), issue("A")]),
-               dict(issues=[{**issue("A"), "acceptance": []}]), dict(issues=[{**issue("A"), "touches": []}]),
+               dict(issues=[{**issue("A"), "acceptance": []}]),
+               dict(issues=[{**issue("A"), "acceptance": [{**issue("A")["acceptance"][0], "id": "RISK-CI"}]}]), dict(issues=[{**issue("A"), "touches": []}]),
                dict(decisions=[{"id": "D", "question": "q", "answer": "", "source": "user"}])]
         grants = contract()["permissions"]
         bad += [dict(permissions={**grants, "deploy": True}), dict(permissions={**grants, "push": False}),
