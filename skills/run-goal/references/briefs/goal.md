@@ -17,7 +17,7 @@ Work in `{{cwd}}`, a throwaway checkout of `{{base}}`. First run `pwd` and `git 
 {{merged}}
 
 ## Review
-1. Run each criterion's check yourself on the real program, through the path a user takes. Status is `pass` only with a result you observed, `fail` with a result that contradicts it, and `unverified` when it could not be run; give the reason. One run may prove several criteria. Do not wait out a fixed delay, such as pacing or a retry wait, that is not itself under test: shorten it in this checkout or inject a clock.
+1. Run each criterion's check yourself on the real program, through the path a user takes. Status is `pass` only with a result you observed, `fail` with a result that contradicts it, and `unverified` when it could not be run; give the reason. Status is `environment` when it could not be run only because this session lacks something that no change to the repository gives, such as a running service, a port or network access, and you cannot start it here: name what is missing and the error. It is not a defect, so do not put it in `blocking`. One run may prove several criteria. Do not wait out a fixed delay, such as pacing or a retry wait, that is not itself under test: shorten it in this checkout or inject a clock.
 2. CI checks that already passed on this content: {{ci}}. Do not repeat what they run, such as the full test suite; for a criterion that asks only for that, give status `pass` with evidence `CI: <check> runs <command>`. If this says `none`, run the test suite once.
 3. Look for defects between the merged changes: one part that does not use, or breaks, another part. `blocking` is only for a reproducible defect that keeps the goal from being met.
 

@@ -824,6 +824,90 @@ class Decisions(Base):
         self.assertEqual(self.phase("A"), "merged")
 
 
+class Environment(Base):
+    """A check that cannot run here is a question for the lead, never a defect in the code."""
+    NO_DB = {"id": "AC-2", "status": "environment", "evidence": "no PostgreSQL on port 5432"}
+
+    def test_review_without_its_environment_asks_and_then_runs_only_what_is_left(self):
+        for verdict in ("PASS", "FAIL"):
+            with self.subTest(verdict=verdict):
+                self.doCleanups()
+                self.setUp()
+                self.begin(contract(), {"A/review-1": {"value": {"verdict": verdict, "criteria": [
+                    {"id": "AC-1", "status": "pass"}, self.NO_DB]}}})
+                self.drive()
+                self.assertEqual((self.phase("A"), self.world["merged"]), ("question", []))
+                self.assertIn("no PostgreSQL on port 5432", self.world["lead"][0])
+                self.assertEqual((len(self.agents("impl")[0]["prompts"]), len(self.agents("plan"))), (1, 1))
+                self.answer("Q1", "--allow")
+                self.drive()
+                self.assertEqual(self.phase("A"), "merged")
+                self.assertEqual(len(self.agents("impl")[0]["prompts"]), 1)
+                (again,) = self.agents("rereview")
+                self.assertIn("- AC-2\n", again["prompts"][0])
+                self.assertNotIn("- AC-1\n", again["prompts"][0])
+                entry = self.call("report", "demo-goal")["issues"]["A"]
+                self.assertEqual((entry["failed_reviews"], entry["blocked"]), (0, 1))
+
+    def test_missing_environment_never_merges(self):
+        value = {"value": {"criteria": [{"id": "AC-1", "status": "pass"}, self.NO_DB]}}
+        self.begin(contract(), {"A/review-1": value, "A/rereview-1": {"value": {"criteria": [self.NO_DB]}}})
+        self.drive()
+        self.answer("Q1", "--allow")
+        self.drive()
+        self.assertEqual((self.phase("A"), self.world["merged"]), ("question", []))
+        self.answer("Q2", "--deny")
+        self.drive()
+        self.assertEqual((self.phase("A"), self.world["merged"]), ("stopped", []))
+
+    def test_missing_environment_of_a_runner_check_asks_too(self):
+        self.begin(contract(issue("A", touches=["a.txt", "auth/**"])),
+                   {"A/impl-1": {"file": "auth/login.py"}, "A/review-1": {"value": {"criteria": [
+                       {"id": "AC-1", "status": "pass"}, {"id": "AC-2", "status": "pass"},
+                       {"id": "RISK-GUARD", "status": "environment", "evidence": "no server"}]}}})
+        self.drive()
+        self.assertIn("RISK-GUARD: no server", self.world["lead"][0])
+        self.assertEqual((self.phase("A"), self.world["merged"]), ("question", []))
+
+    def test_real_findings_are_repaired_without_the_environment(self):
+        self.begin(contract(), {"A/review-1": {"value": {"verdict": "FAIL", "criteria": [
+            {"id": "AC-1", "status": "fail"}, self.NO_DB]}}})
+        self.drive()
+        repair = self.agents("impl")[0]["prompts"][1]
+        findings = repair.split("## Findings", 1)[1].split("## Acceptance", 1)[0]
+        self.assertIn("AC-1 is fail", findings)
+        self.assertNotIn("AC-2", findings)
+        self.assertIn("- AC-2\n", self.agents("rereview")[0]["prompts"][0])
+        self.assertEqual(self.phase("A"), "merged")
+
+    def test_worker_without_its_environment_asks_at_once_and_keeps_its_commits(self):
+        blocked = {"status": "blocked", "question": {"category": "environment", "question": "PostgreSQL is down"}}
+        self.begin(contract(), {"A/impl-1": {"value": blocked}, "A/impl-2": {"noop": True}})
+        self.drive()
+        self.assertEqual((self.phase("A"), len(self.agents("plan"))), ("question", 1))
+        self.assertIn("PostgreSQL is down", self.world["lead"][0])
+        self.answer("Q1", "--allow")
+        self.drive()
+        self.assertEqual((self.phase("A"), len(self.agents("plan")), len(self.agents("impl"))), ("merged", 1, 1))
+
+    def test_environment_is_not_a_category_for_decisions(self):
+        entry = {"category": "environment", "question": "x"}
+        plan = {"summary": "", "files": [], "steps": [], "verify": [], "decisions": [entry], "contradictions": []}
+        self.assertIn("unknown decision category", g.reply_problem("plan", plan))
+
+    def test_goal_check_without_its_environment_is_unverified_and_can_be_repeated(self):
+        value = contract(issue("A"), issue("B"))
+        self.begin(value, {"goal/goal-1": {"value": {"criteria": [{**self.NO_DB, "id": "GOAL-1"}]}}})
+        self.drive()
+        check = self.call("report", "demo-goal")["goal_check"]
+        self.assertEqual(check["result"], "unverified")
+        self.assertIn("no PostgreSQL", check["findings"][0])
+        draft = self.call("draft", "--amend", stdin=json.dumps(value))
+        self.call("approve", "demo-goal", "--digest", draft["digest"])
+        self.drive()
+        self.assertEqual(self.call("status", "demo-goal")["goal_check"], "pass")
+
+
 class Workers(Base):
     def test_bad_reply_is_nudged_then_gated(self):
         self.begin(contract(), {"A/plan-1/0": {"text": "I think..."}})
@@ -1110,6 +1194,57 @@ class Output(Base):
                   for key, phase, minute in (("A", "review", "00"), ("B", "plan", "01"), ("A", "implement", "03"),
                                              ("A", "review", "10"), ("A", "ci", "11"), ("A", "merge", "15"))]
         self.assertEqual(g.phase_minutes(events, "A"), {"review": 4.0, "implement": 7.0, "ci": 4.0})
+
+    def test_waiting_counts_only_time_in_which_nothing_else_could_run(self):
+        def event(minute, kind, issue=None, **fields):
+            return {"kind": kind, "issue": issue, "at": f"2026-12-20T12:{minute}:00+00:00", **fields}
+        events = [event("00", "phase", "A", to="plan"), event("01", "phase", "B", to="implement"),
+                  event("02", "phase", "A", to="question"), event("10", "phase", "B", to="merged"),
+                  event("15", "phase", "A", to="merge"), event("16", "question", id="Q2"),
+                  event("26", "answer", id="Q2"), event("30", "phase", "A", to="verify")]
+        self.assertEqual(g.waiting_minutes(events), 15)
+
+    def test_report_keeps_the_rework_from_before_an_amendment(self):
+        blocked = {"status": "blocked", "question": {"category": "cost", "question": "Pay?"}}
+        self.begin(contract(), {"A/review-1": {"value": {"verdict": "FAIL", "criteria": [
+            {"id": "AC-1", "status": "pass"}, {"id": "AC-2", "status": "fail"}]}},
+            "A/impl-2": {"noop": True, "value": blocked}})
+        self.drive()
+        self.assertEqual(self.phase("A"), "question")
+        draft = self.call("draft", "--amend", stdin=json.dumps(contract(issue("A", criteria=1))))
+        self.call("approve", "demo-goal", "--digest", draft["digest"])
+        self.drive()
+        self.assertEqual((self.phase("A"), self.state()["issues"]["A"]["repairs"]), ("merged", 0))
+        report = self.call("report", "demo-goal")
+        entry = report["issues"]["A"]
+        self.assertEqual([entry[name] for name in ("failed_reviews", "repairs", "replans", "blocked")], [1, 1, 0, 1])
+        self.assertEqual(entry["turns"]["plan"], 2)
+        self.assertEqual(report["minutes"], report["waiting_minutes"] + report["working_minutes"])
+
+    def test_status_tells_a_dead_runner_from_one_that_waits(self):
+        self.begin(contract(), {"A/plan-1": {"value": {"contradictions": ["no"]}}})
+        self.assertIn("resume demo-goal", self.call("status", "demo-goal")["attention"])
+        self.assertIn("attention", self.call("status")["goals"][0])
+        with g.lock(self.store.dir("demo-goal") / "runner.lock"):
+            self.assertNotIn("attention", self.call("status", "demo-goal"))
+        self.drive()
+        self.assertEqual(self.phase("A"), "question")
+        self.assertNotIn("attention", self.call("status", "demo-goal"))
+        self.answer("Q1", "--text", "go on")
+        self.assertIn("attention", self.call("status", "demo-goal"))
+        self.drive()
+        self.assertEqual(self.state()["phase"], "done")
+        self.assertNotIn("attention", self.call("status", "demo-goal"))
+        self.assertNotIn("attention", self.call("status")["goals"][0])
+
+    def test_status_of_a_paused_goal_does_not_ask_for_a_resume(self):
+        self.begin(contract(issue("A"), issue("B", depends_on=["A"])))
+        self.drive(until=lambda: self.phase("A") == "merge")
+        self.change(base_checks=[["ci", "failure"]])
+        self.drive()
+        self.assertNotIn("attention", self.call("status", "demo-goal"))
+        self.answer("Q1", "--allow")
+        self.assertIn("attention", self.call("status", "demo-goal"))
 
     def test_outputs_stay_small(self):
         value = contract(*[issue(f"K{index}") for index in range(8)])

@@ -59,7 +59,7 @@ When CI on the merge commit fails, remaining merges and new issues pause and the
 
 ## Time
 
-An ordinary issue should merge about 30 minutes after approval. Planning, CI and the merge take about 10 of them in a repository with five minutes of CI, and each further review round adds one CI run. `report` gives the minutes of each issue by phase; `ci` there is only the wait that is left after the review. The runner reports an agent turn that runs for over 30 minutes.
+An ordinary issue should merge about 30 minutes after approval. Planning, CI and the merge take about 10 of them in a repository with five minutes of CI, and each further review round adds one CI run. `report` splits the total into `working_minutes` and `waiting_minutes`, the time in which a question was open and nothing else could run. It gives the minutes of each issue by phase; `ci` there is only the wait that is left after the review. `failed_reviews`, `repairs`, `replans`, `blocked` and `turns` count the whole run, including the part before an amendment; `repairs` includes the return of a merge conflict to the worker, and `blocked` counts how often a worker or reviewer could not go on. The runner reports an agent turn that runs for over 30 minutes.
 
 Runner checks come from the diff, not from what agents report. The reviewer must give each one a status, and a missing status blocks.
 
@@ -73,7 +73,7 @@ Runner checks come from the diff, not from what agents report. The reviewer must
 
 They match paths and names, so risky code in an ordinary file still depends on the reviewer.
 
-A criterion with status `pass` must carry evidence; otherwise the reviewer is asked again.
+A criterion with status `pass` must carry evidence; otherwise the reviewer is asked again. Status `environment` means that the check could not run because the session lacks a service, port or network access. It never passes and never goes to the worker as a finding: real findings are repaired first, and when only the environment is left, the runner asks. After `--allow`, a `re-reviewer` checks what is left. A worker that cannot finish for the same reason is asked about at once, without a new plan.
 
 When every issue is merged, a new `reviewer` session checks the goal-level `acceptance` on the final base. The result is `pass`, `fail`, `unverified`, `not run` (an issue stopped or the user declined to continue) or `not needed` (no goal-level criteria). An approved amendment repeats it.
 
@@ -87,4 +87,4 @@ Agents run without GitHub login, push target, SSH or Railway token. This limits 
 
 ## State
 
-`<git common dir>/agent-workflow/goals/<goal>/` holds `contract.json`, `state.json`, `events.jsonl` and agent replies. Only the runner writes `state.json`. The runner is a `systemd-run --user` service, so it outlives the conversation.
+`<git common dir>/agent-workflow/goals/<goal>/` holds `contract.json`, `state.json`, `events.jsonl` and agent replies. Only the runner writes `state.json`. The runner is a `systemd-run --user` service, so it outlives the conversation but not a restart of WSL or the computer. `status` then shows `attention`, and `resume` continues.
