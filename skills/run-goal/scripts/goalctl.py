@@ -469,7 +469,8 @@ def reply_problem(role, value):
     for item in value.get("decisions", []) + ([value["question"]] if value.get("question") else []):
         if not isinstance(item, dict) or not str(item.get("question", "")).strip() or not item.get("category"):
             return "each decision needs category and question"
-        if item["category"] not in CRITICAL | {"normal"}:
+        # Only a blocked worker reports its environment; it is not a decision about the product.
+        if item["category"] not in CRITICAL | {"normal"} | ({"environment"} if item is value.get("question") else set()):
             return f"unknown decision category {item['category']!r}"
     if role == "impl" and value["status"] not in ("done", "blocked"):
         return "status must be done or blocked"
@@ -478,11 +479,14 @@ def reply_problem(role, value):
     if role in ("review", "rereview", "goal"):
         if value["verdict"] not in ("PASS", "FAIL"):
             return "verdict must be PASS or FAIL"
-        if any(not isinstance(item, dict) or item.get("status") not in ("pass", "fail", "unverified")
+        if any(not isinstance(item, dict) or item.get("status") not in ("pass", "fail", "unverified", "environment")
                for item in value["criteria"]):
-            return "each criterion needs id and status pass, fail or unverified"
+            return "each criterion needs id and status pass, fail, unverified or environment"
         if any(item["status"] == "pass" and not str(item.get("evidence") or "").strip() for item in value["criteria"]):
             return "each criterion with status pass needs evidence: the command and the result you observed"
+        if any(item["status"] == "environment" and not str(item.get("evidence") or "").strip()
+               for item in value["criteria"]):
+            return "each criterion with status environment needs evidence: what is missing and the error"
         if any(not isinstance(item, dict) or not str(item.get("scenario", "")).strip() for item in value["blocking"]):
             return "each blocking finding needs a scenario"
         if value["verdict"] == "FAIL" and not value["blocking"] \
@@ -623,6 +627,7 @@ class Runner:
                 continue
             elif canonical(old) != canonical(spec_item) or item["phase"] == "stopped":
                 self.drop_agent(item)
+                self.event("phase", key, frm=item["phase"], to="waiting")
                 item.update(phase="waiting", plan=None, mode="implement", repairs=0, replans=0, consults=0, syncs=0,
                             findings=[], claims=[], criteria={}, reviewed_sha=None, passed_sha=None,
                             merge_approved=None, scope="full", reason=None, errors=0, retry_at=None,
@@ -699,9 +704,23 @@ class Runner:
                 self.flush()
             return False
         self.state["phase"] = "running"
+        return self.progressing(phases)
+
+    def progressing(self, phases):
+        """Unfinished issues can move on without an answer."""
         if phases & ACTIVE and not (self.state["halted"] and phases & ACTIVE <= {"merge"}):
             return True
         return any(self.startable(key) for key, item in self.state["issues"].items() if item["phase"] == "waiting")
+
+    def has_work(self):
+        """A runner would do something now. Reads only, so `status` can ask while no runner is alive."""
+        if list((self.folder / "inbox").glob("*.json")):
+            return True
+        phases = {item["phase"] for item in self.state["issues"].values()}
+        if not phases <= TERMINAL:
+            return self.progressing(phases)
+        return self.state["phase"] != "done" and not (self.state["halted"] and any(
+            entry["issue"] is None and entry["answer"] is None for entry in self.state["questions"]))
 
     def goal_check(self):
         """Judge the combined result on the final base. 'running', 'paused' until an answer, or 'done'."""
@@ -1057,20 +1076,23 @@ class Runner:
             raise GoalError(f"implementation {wrong}")
         if reply["status"] == "blocked":
             question = reply["question"]
-            item["turn"] = None
+            item.update(turn=None, sha=head)
+            if question["category"] == "environment":
+                raise GoalError(f"The worker cannot go on in its environment, not because of the code: "
+                                f"{question['question']}")
             if question["category"] in CRITICAL:
                 self.decisions(key, item, {"decisions": [question]}, "implement")
             elif item["consults"] < 2:
                 item["consults"] += 1
                 item["notes"].append(f"The implementer is blocked and asks the planner: {question['question']}")
-                item["sha"] = head
                 self.move(key, "plan")
             else:
                 self.ask(key, "decision", question["question"], "implement", "normal", question.get("options", []))
             return
         need(reply["head_sha"] == head, f"reported {reply['head_sha']}, worktree is at {head}")
         need(not self.git(item, "status", "--porcelain"), "implementation left uncommitted changes")
-        need(head != item["sha"] or item["pr"], "implementation made no commit")
+        # Commits from before a pause count, so compare with the base and not with the start of this turn.
+        need(head != self.merge_base(item) or item["pr"], "implementation made no commit")
         if self.decisions(key, item, reply, "implement"):
             item["sha"] = head
             return
@@ -1241,15 +1263,23 @@ class Runner:
                     "text": f"Runner check {ident} is {status}: {risks[ident]['text']} Paths: "
                             + ", ".join(risks[ident]["paths"][:40]) if ident in risks
                     else f"Acceptance {ident} is {status}; make its check pass and reproducible."}
-                   for ident, status in item["criteria"].items() if status != "pass" and ident not in claimed]
+                   for ident, status in item["criteria"].items()
+                   if status not in ("pass", "environment") and ident not in claimed]
+        missing = [ident for ident, status in item["criteria"].items() if status == "environment"]
         all_pass = all(item["criteria"].get(entry["id"]) == "pass" for entry in issue["acceptance"])
-        passed = reply["verdict"] == "PASS" and not claims and all_pass
+        passed = reply["verdict"] == "PASS" and not claims and not missing and all_pass
         self.event("review", key, role=role, sha=item["sha"], passed=passed, claims=len(claims))
         if passed:
             item.update(claims=[], scope="delta")
             self.move(key, "ci", passed_sha=item["sha"])
             return
         item.update(claims=claims, scope="delta")
+        if missing and not claims:
+            # No code change can fix this. The retry reviews only the checks that are left.
+            why = "; ".join(f"{entry['id']}: {clip(entry['evidence'], 200)}" for entry in reply["criteria"]
+                            if entry.get("id") in missing)
+            raise GoalError(f"The review of PR #{item['pr']} found no defect but could not run "
+                            f"{', '.join(missing)} in its environment. {why}")
         # A check that is already red joins this repair; one that still runs is not worth the wait.
         result, checks = self.ci_result(item, view) if view["headRefOid"] == item["sha"] else ("wait", [])
         self.repair(key, item, claims + (self.ci_findings(checks) if result == "fail" else []))
@@ -1628,10 +1658,17 @@ def cmd_run(args, store):
         return {"goal": args.goal, "error": str(exc)}
 
 
+def attention(store, goal):
+    """What to do when work is left and no runner is alive: a restart of WSL or the computer ends it silently."""
+    if running(store, goal) or not Runner(store, goal).has_work():
+        return {}
+    return {"attention": f"work is left but the runner is not running; continue with `resume {goal}`"}
+
+
 def cmd_status(args, store):
     if not args.goal:
-        return {"goals": [{"goal": name, "phase": read_json(store.dir(name) / "state.json")["phase"]}
-                          for name in store.goals()[-20:]]}
+        return {"goals": [{"goal": name, "phase": read_json(store.dir(name) / "state.json")["phase"],
+                           **attention(store, name)} for name in store.goals()[-20:]]}
     contract, state = store.load(args.goal)
     issues = {}
     for key, item in state["issues"].items():
@@ -1645,7 +1682,7 @@ def cmd_status(args, store):
                   "text": clip(item["text"], 500), "options": [clip(option, 160) for option in item["options"][:4]],
                   "recommendation": clip(item["recommendation"], 240)}
                  for item in state["questions"] if item["answer"] is None]
-    return {"goal": args.goal, "phase": state["phase"], "halted": state["halted"],
+    return {"goal": args.goal, "phase": state["phase"], **attention(store, args.goal), "halted": state["halted"],
             "goal_check": (state.get("check") or {}).get("result"), "runner": running(store, args.goal), "issues": issues, "questions": questions[:5],
             "more_questions": max(0, len(questions) - 5)}
 
@@ -1660,19 +1697,51 @@ def phase_minutes(events, key):
     return {phase: round(value, 1) for phase, value in total.items()}
 
 
+def waiting_minutes(events):
+    """Minutes in which a question was open and nothing else could run."""
+    phases, goal_wide, total, last = {}, set(), 0, None
+    for entry in events:
+        at = datetime.fromisoformat(entry["at"])
+        active = set(phases.values()) & (ACTIVE - ({"merge"} if goal_wide else set()))
+        if last and (goal_wide or "question" in phases.values()) and not active:
+            total += (at - last).total_seconds() / 60
+        last = at
+        if entry["kind"] == "phase":
+            phases[entry["issue"]] = entry["to"]
+        elif entry["kind"] == "question" and not entry["issue"]:
+            goal_wide.add(entry["id"])
+        elif entry["kind"] == "answer":
+            goal_wide.discard(entry["id"])
+    return round(total)
+
+
+def rework(events, key):
+    """Counts from the event log. The counters in the state start again after an amendment."""
+    mine = [entry for entry in events if entry.get("issue") == key]
+    moves = [(entry["frm"], entry["to"]) for entry in mine if entry["kind"] == "phase"]
+    after = {"review", "ci", "merge"}
+    return {"failed_reviews": sum(entry["kind"] == "review" and entry["claims"] > 0 for entry in mine),
+            "repairs": sum(left in after and right == "implement" for left, right in moves),
+            "replans": sum(left in after and right == "plan" for left, right in moves),
+            "blocked": sum((left, right) in {("implement", "plan"), ("implement", "question"), ("review", "question")}
+                           for left, right in moves)}
+
+
 def cmd_report(args, store):
     contract, state = store.load(args.goal)
     events = [json.loads(line) for line in (store.dir(args.goal) / "events.jsonl").read_text().splitlines()]
     started = datetime.fromisoformat(state["approved_at"])
+    minutes = round((datetime.fromisoformat(events[-1]["at"]) - started).total_seconds() / 60)
+    waiting = waiting_minutes(events)
     return {"goal": args.goal, "title": contract["title"], "outcome": contract["outcome"], "phase": state["phase"],
-            "minutes": round((datetime.fromisoformat(events[-1]["at"]) - started).total_seconds() / 60),
+            "minutes": minutes, "waiting_minutes": waiting, "working_minutes": minutes - waiting,
             "turns": sum(item["kind"] == "turn" for item in events),
             "user_questions": len(state["questions"]), "halted": state["halted"],
             "goal_check": {name: (state.get("check") or {}).get(name) for name in
                            ("result", "sha", "criteria", "findings")},
             "issues": {key: {"phase": item["phase"], "issue": item["number"], "pr": item["pr"],
                              "merge_sha": item["merge_sha"], "minutes": phase_minutes(events, key),
-                             "repairs": item["repairs"], "replans": item["replans"],
+                             **rework(events, key), "turns": item["counts"],
                              "criteria": item["criteria"], "base_ci": item.get("base_ci"), "reason": item["reason"],
                              "auto_decisions": [f"{clip(entry['question'], 160)} -> {clip(entry.get('choice', ''), 160)}"
                                                 for entry in item["decisions"][:10]],
