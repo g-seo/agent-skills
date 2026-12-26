@@ -42,6 +42,13 @@ NO_CHECKS_GRACE = 90
 CRITIQUE_WAIT = 240
 ROLES = {"plan": "planner", "impl": "worker", "review": "reviewer", "rereview": "re-reviewer",
          "critique": "planner", "goal": "reviewer"}
+PROFILE_ROLES = ("planner", "worker", "reviewer", "re-reviewer")
+PROFILE_FIELDS = ("provider", "model", "modeId", "thinkingOptionId")
+PROFILE_ALIASES = {"provider": "provider", "model": "model", "mode": "modeId", "modeId": "modeId",
+                   "thinking": "thinkingOptionId", "effort": "thinkingOptionId",
+                   "thinkingOptionId": "thinkingOptionId"}
+READONLY_MODES = {"plan", "read-only", "readonly", "read_only"}
+CLEAR_VALUES = {"", "-", "unset"}
 CRITICAL = {"data_loss", "security", "privacy_legal", "cost", "compatibility", "contract_change"}
 ACTIVE = {"setup", "plan", "implement", "publish", "ci", "review", "merge", "verify"}
 TERMINAL = {"merged", "stopped"}
@@ -354,20 +361,160 @@ class Store:
             stream.write(json.dumps({"at": now(), **fields}, ensure_ascii=False) + "\n")
 
 
-def load_profiles():
+def normalize_profile(raw, label):
+    need(isinstance(raw, dict), f"profile {label!r} must be an object")
+    fields = {}
+    for key in PROFILE_FIELDS:
+        value = raw.get(key)
+        need(value is None or isinstance(value, str), f"profile {label!r}.{key} must be text or null")
+        fields[key] = (value or "").strip() or None
+    need(fields["provider"], f"profile {label!r} needs provider")
+    return fields
+
+
+def read_paseo_profiles():
     path = Path(os.environ.get("PASEO_HOME") or Path.home() / ".paseo") / "config.json"
     try:
         entries = read_json(path)["daemon"]["agentProfiles"]
-    except (OSError, ValueError, KeyError) as exc:
+        need(isinstance(entries, list), "daemon.agentProfiles must be a list")
+    except (OSError, ValueError, KeyError, TypeError) as exc:
         raise GoalError(f"cannot read agent profiles from {path}: {exc}")
+    by_name = {}
+    for item in entries:
+        if isinstance(item, dict) and isinstance(item.get("name"), str) and item["name"].strip():
+            by_name.setdefault(item["name"].strip(), []).append(item)
+    return by_name
+
+
+def pick_paseo_profile(by_name, name):
+    matches = by_name.get(name, [])
+    if len(matches) != 1:
+        hint = f" (available: {', '.join(sorted(by_name))}; map with `profiles <goal> --role ...`)" if by_name else ""
+        raise GoalError(f"Paseo agent profile {name!r}: expected one, found {len(matches)}{hint}")
+    return normalize_profile(matches[0], name)
+
+
+def available_profiles(by_name):
     found = {}
-    for name in sorted(set(ROLES.values())):
-        matches = [item for item in entries if item.get("name") == name]
-        need(len(matches) == 1, f"Paseo agent profile {name!r}: expected one, found {len(matches)}")
-        fields = {key: matches[0].get(key) for key in ("provider", "model", "modeId", "thinkingOptionId")}
-        need(all(fields.values()), f"Paseo agent profile {name!r} needs provider, model, modeId and thinkingOptionId")
-        found[name] = fields
+    for name, matches in sorted(by_name.items()):
+        if len(matches) == 1:
+            try:
+                found[name] = normalize_profile(matches[0], name)
+            except GoalError:
+                pass
     return found
+
+
+def load_profiles(role_map=None, by_name=None):
+    by_name = read_paseo_profiles() if by_name is None else by_name
+    role_map = role_map or {}
+    found = {}
+    for role in ("planner", "worker", "reviewer"):
+        found[role] = pick_paseo_profile(by_name, role_map.get(role, role))
+    if "re-reviewer" in role_map:
+        found["re-reviewer"] = pick_paseo_profile(by_name, role_map["re-reviewer"])
+    elif "re-reviewer" in by_name:
+        found["re-reviewer"] = pick_paseo_profile(by_name, "re-reviewer")
+    else:
+        found["re-reviewer"] = dict(found["reviewer"])
+    return found
+
+
+def inspect_default_profiles(by_name):
+    resolved, missing = {}, []
+    for role in ("planner", "worker", "reviewer"):
+        matches = by_name.get(role, [])
+        if len(matches) == 1:
+            resolved[role] = normalize_profile(matches[0], role)
+        elif not matches:
+            resolved[role] = None
+            missing.append(role)
+        else:
+            raise GoalError(f"Paseo agent profile {role!r}: expected one, found {len(matches)}")
+    if "re-reviewer" in by_name:
+        resolved["re-reviewer"] = pick_paseo_profile(by_name, "re-reviewer")
+    else:
+        resolved["re-reviewer"] = dict(resolved["reviewer"]) if resolved["reviewer"] else None
+    return resolved, missing
+
+
+def format_profile(profile):
+    head = f"{profile['provider']}/{profile['model']}" if profile.get("model") else profile["provider"]
+    extras = [profile[key] for key in ("thinkingOptionId", "modeId") if profile.get(key)]
+    return f"{head} ({', '.join(extras)})" if extras else head
+
+
+def profile_warnings(profiles):
+    warnings = []
+    for role in ("worker", "reviewer", "re-reviewer"):
+        entry = profiles.get(role)
+        if not entry:
+            continue
+        mode = (entry.get("modeId") or "").lower()
+        if mode in READONLY_MODES:
+            detail = "editing files and committing" if role == "worker" else "running checks or adding temporary files"
+            warnings.append(f"{role} uses mode {entry['modeId']!r}, which may block {detail}.")
+    return warnings
+
+
+def expand_targets(target):
+    if target == "all":
+        return list(PROFILE_ROLES)
+    need(target in PROFILE_ROLES, f"unknown role {target!r}; choose from {', '.join(PROFILE_ROLES)}, all")
+    return [target]
+
+
+def parse_role_maps(items):
+    mapped = {}
+    for entry in items or ():
+        need("=" in entry, f"--role needs ROLE=PROFILE, got {entry!r}")
+        target, name = (part.strip() for part in entry.split("=", 1))
+        need(name, f"--role {target} needs a Paseo profile name")
+        for role in expand_targets(target):
+            mapped[role] = name
+    return mapped
+
+
+def parse_field_sets(items):
+    changes = []
+    for entry in items or ():
+        need("=" in entry and "." in entry.split("=", 1)[0], f"--set needs ROLE.FIELD=VALUE, got {entry!r}")
+        left, value = entry.split("=", 1)
+        target, field = (part.strip() for part in left.rsplit(".", 1))
+        canonical_field = PROFILE_ALIASES.get(field)
+        need(canonical_field, f"unknown profile field {field!r}; choose from provider, model, mode, effort")
+        raw = value.strip()
+        resolved_value = None if raw.lower() in CLEAR_VALUES else raw
+        for role in expand_targets(target):
+            changes.append((role, canonical_field, resolved_value))
+    return changes
+
+
+def pending_profiles(folder, state):
+    """Effective profiles for an approved goal, including any queued inbox update not yet consumed by the runner."""
+    profiles = {role: normalize_profile(state["profiles"][role], role) for role in PROFILE_ROLES}
+    inbox = folder / "inbox"
+    if inbox.is_dir():
+        for path in sorted(inbox.glob("*.json")):
+            try:
+                entry = read_json(path)
+            except (OSError, ValueError):
+                continue
+            if entry.get("type") == "profiles" and isinstance(entry.get("profiles"), dict):
+                profiles = {role: normalize_profile(entry["profiles"][role], role) for role in PROFILE_ROLES}
+    return profiles
+
+
+def goal_profiles(store, goal, by_name=None):
+    """Resolved profiles for a drafted or approved goal (or Paseo defaults if no overrides exist yet)."""
+    folder = store.dir(goal)
+    if (folder / "state.json").exists():
+        return pending_profiles(folder, read_json(folder / "state.json"))
+    saved = folder / "profiles.json"
+    if saved.exists():
+        data = read_json(saved)
+        return {role: normalize_profile(data[role], role) for role in PROFILE_ROLES}
+    return load_profiles(by_name=by_name)
 
 
 def new_check_state(previous=None):
@@ -378,11 +525,11 @@ def new_check_state(previous=None):
 
 def new_issue_state():
     return {"phase": "waiting", "number": None, "worktree": None, "branch": None, "pr": None, "sha": None,
-            "impl": None, "turn": None, "counts": {}, "plan": None, "mode": "implement", "repairs": 0, "replans": 0,
-            "consults": 0, "syncs": 0, "findings": [], "notes": [], "criteria": {}, "claims": [],
-            "reviewed_sha": None, "passed_sha": None, "merge_approved": None, "scope": "full", "tripwire": None,
-            "decisions": [], "nonblocking": [], "report": None, "pushed_at": None, "merge_sha": None,
-            "merged_at": None, "base_ci": None, "errors": 0, "retry_at": None, "reason": None}
+            "impl": None, "impl_profile": None, "turn": None, "counts": {}, "plan": None, "mode": "implement",
+            "repairs": 0, "replans": 0, "consults": 0, "syncs": 0, "findings": [], "notes": [], "criteria": {},
+            "claims": [], "reviewed_sha": None, "passed_sha": None, "merge_approved": None, "scope": "full",
+            "tripwire": None, "decisions": [], "nonblocking": [], "report": None, "pushed_at": None,
+            "merge_sha": None, "merged_at": None, "base_ci": None, "errors": 0, "retry_at": None, "reason": None}
 
 
 # ---------------------------------------------------------------- Paseo
@@ -416,9 +563,11 @@ def agent_find(labels):
 
 
 def agent_start(profile, cwd, title, labels, env, prompt):
-    args = ["run", "--no-wait", "--new-workspace", "local", "--cwd", str(cwd), "--provider", profile["provider"],
-            "--model", profile["model"], "--mode", profile["modeId"], "--thinking", profile["thinkingOptionId"],
-            "--title", title]
+    args = ["run", "--no-wait", "--new-workspace", "local", "--cwd", str(cwd), "--provider", profile["provider"]]
+    for flag, key in (("--model", "model"), ("--mode", "modeId"), ("--thinking", "thinkingOptionId")):
+        if profile.get(key):
+            args += [flag, profile[key]]
+    args += ["--title", title]
     for key, value in labels.items():
         args += ["--label", f"{key}={value}"]
     for key, value in env.items():
@@ -560,14 +709,46 @@ class Runner:
         for path in sorted((self.folder / "inbox").glob("*.json")):
             value = read_json(path)
             try:
-                if value["type"] == "answer":
+                kind = value["type"]
+                if kind == "answer":
                     self.apply_answer(value)
+                elif kind == "profiles":
+                    self.apply_profiles(value["profiles"])
                 else:
                     self.apply_amendment(value["contract"])
             except GoalError as exc:
-                self.notify(f"rejected-{path.stem}", f"a contract amendment was rejected: {exc}")
+                label = "profile update" if value.get("type") == "profiles" else "contract amendment"
+                self.notify(f"rejected-{path.stem}", f"a {label} was rejected: {exc}")
             self.save()
             path.unlink()
+
+    def apply_profiles(self, raw_profiles):
+        need(isinstance(raw_profiles, dict) and set(raw_profiles) == set(PROFILE_ROLES),
+             f"profiles must define {sorted(PROFILE_ROLES)}")
+        updated = {role: normalize_profile(raw_profiles[role], role) for role in PROFILE_ROLES}
+        previous = self.state["profiles"]
+        changed = [role for role in PROFILE_ROLES if updated[role] != previous.get(role)]
+        if not changed:
+            return
+        self.state["profiles"] = updated
+        if "worker" in changed:
+            for item in self.state["issues"].values():
+                turn = item.get("turn")
+                if turn and turn["role"] == "impl" and turn["sent"]:
+                    turn.setdefault("profile", previous.get("worker"))
+                else:
+                    if turn and turn["role"] == "impl":
+                        item["turn"] = None
+                    item["impl"] = None
+                    item["impl_profile"] = None
+        for item in self.state["issues"].values():
+            if item["phase"] not in TERMINAL | {"question"}:
+                item["errors"], item["retry_at"] = 0, None
+        check = self.state.get("check")
+        if check and not check.get("result"):
+            check["errors"], check["retry_at"] = 0, None
+        self.event("profiles", changed=changed, profiles={role: format_profile(updated[role]) for role in changed})
+        self.moved = True
 
     def apply_answer(self, value):
         question = next((item for item in self.state["questions"] if item["id"] == value["id"]), None)
@@ -606,6 +787,7 @@ class Runner:
             run(["paseo", "archive", turn["agent"], "--force"], env=paseo_env())
             if item.get("impl") == turn["agent"]:
                 item["impl"] = None
+                item["impl_profile"] = None
         item["turn"] = None
 
     def apply_amendment(self, contract):
@@ -950,6 +1132,7 @@ class Runner:
             self.save()
         marker = f"[goalctl {self.goal}/{key}/{turn['name']}/{turn['nudges']}]"
         labels = {"goal": self.goal, "goal-issue": key, "goal-turn": turn["name"]}
+        profile = self.state["profiles"][ROLES[role]]
         if not turn["sent"]:
             text = f"{marker}\n{prompt}"
             need(len(text.encode()) < 120000, "the brief is too large for one prompt")
@@ -957,12 +1140,15 @@ class Runner:
                 turn["agent"] = None
             if turn["agent"] is None:
                 turn["agent"] = agent_find(labels) or agent_start(
-                    self.state["profiles"][ROLES[role]], cwd, f"{key} #{item.get('number') or '-'} {turn['name']}", labels,
+                    profile, cwd, f"{key} #{item.get('number') or '-'} {turn['name']}", labels,
                     worker_env(self.folder), text)
+                turn["profile"] = dict(profile)
             elif not agent_reply(agent_log(turn["agent"]), marker)[0]:
                 out(["paseo", "send", turn["agent"], "--no-wait", "--prompt", text], env=paseo_env())
+                turn.setdefault("profile", dict(item.get("impl_profile") or profile))
             turn["sent"] = True
-            self.event("turn", key, turn=turn["name"], agent=turn["agent"])
+            self.event("turn", key, turn=turn["name"], agent=turn["agent"],
+                       profile=format_profile(turn.get("profile") or profile))
             self.save()
             return None
         info = paseo_json("inspect", turn["agent"])
@@ -1059,11 +1245,13 @@ class Runner:
         values = {**self.context(key, item, issue), "findings": self.findings_text(item["findings"]),
                   "plan": json.dumps({name: plan[name] for name in ("summary", "files", "steps", "verify")},
                                      indent=1, ensure_ascii=False)}
-        brief = "repair" if item["mode"] == "repair" and item["impl"] else "implement"
-        reply = self.turn(key, "impl", render_brief(brief, **values), item["worktree"], item["impl"])
+        worker = item["impl"] if item.get("impl_profile") in (None, self.state["profiles"]["worker"]) else None
+        brief = "repair" if item["mode"] == "repair" and worker else "implement"
+        reply = self.turn(key, "impl", render_brief(brief, **values), item["worktree"], worker)
         if reply is None:
             return
         item["impl"] = item["turn"]["agent"]
+        item["impl_profile"] = item["turn"].get("profile") or dict(self.state["profiles"]["worker"])
         head = self.head(item)
         wrong = None
         if Path(reply["cwd"]).resolve() != Path(item["worktree"]).resolve():
@@ -1436,11 +1624,14 @@ class Critic(Runner):
         self.path, self.notices = self.folder / "critique.json", []
         self.state = read_json(self.path) if self.path.exists() else None
         previous = self.state["issues"]["contract"] if self.state else None
+        profiles = goal_profiles(store, goal)
         if not self.state or self.state["digest"] != digest(contract):
             if previous and not self.state["result"]:
                 self.drop_agent(previous)
-            self.state = {"digest": digest(contract), "result": None, "profiles": load_profiles(),
+            self.state = {"digest": digest(contract), "result": None, "profiles": profiles,
                           "issues": {"contract": new_check_state(previous)}}
+        elif not self.state["result"]:
+            self.state["profiles"] = profiles
 
     def save(self):
         write_json(self.path, self.state)
@@ -1470,7 +1661,69 @@ class Critic(Runner):
 # ---------------------------------------------------------------- commands
 
 def cmd_profiles(args, store):
-    return {"profiles": load_profiles()}
+    modifying = bool(args.role or args.sets or args.reload or args.reset)
+    if modifying:
+        need(args.goal, "specify a goal id to change profiles")
+    if args.reset:
+        need(not (args.role or args.sets or args.reload),
+             "--reset cannot be combined with --role, --set or --reload")
+    if not modifying:
+        if not args.goal:
+            by_name = read_paseo_profiles()
+            resolved, missing = inspect_default_profiles(by_name)
+            warnings = profile_warnings(resolved)
+            if missing:
+                warnings.append(f"missing default Paseo profile(s): {', '.join(missing)}; "
+                                "create them or map per goal with `profiles <goal> --role ...`.")
+            return {"profiles": resolved, "available": available_profiles(by_name), "warnings": warnings}
+        folder = store.dir(args.goal)
+        if (folder / "state.json").exists():
+            resolved = pending_profiles(folder, read_json(folder / "state.json"))
+            try:
+                avail = available_profiles(read_paseo_profiles())
+            except GoalError:
+                avail = {}
+        else:
+            by_name = read_paseo_profiles()
+            resolved = goal_profiles(store, args.goal, by_name=by_name)
+            avail = available_profiles(by_name)
+        return {"goal": args.goal, "profiles": resolved, "available": avail, "warnings": profile_warnings(resolved)}
+    folder = store.dir(args.goal)
+    approved = (folder / "state.json").exists()
+    role_map = parse_role_maps(args.role)
+    field_sets = parse_field_sets(args.sets)
+    if args.reset:
+        new_profiles = load_profiles()
+        if not approved:
+            (folder / "profiles.json").unlink(missing_ok=True)
+            return {"goal": args.goal, "profiles": new_profiles, "applied": "reset",
+                    "warnings": profile_warnings(new_profiles)}
+    else:
+        need_paseo = bool(args.reload or role_map or (not approved and not (folder / "profiles.json").exists()))
+        by_name = read_paseo_profiles() if need_paseo else None
+        if args.reload:
+            new_profiles = load_profiles(role_map=role_map, by_name=by_name)
+        elif approved:
+            new_profiles = pending_profiles(folder, read_json(folder / "state.json"))
+            for role, name in role_map.items():
+                new_profiles[role] = pick_paseo_profile(by_name, name)
+        elif (folder / "profiles.json").exists():
+            saved = read_json(folder / "profiles.json")
+            new_profiles = {role: normalize_profile(saved[role], role) for role in PROFILE_ROLES}
+            for role, name in role_map.items():
+                new_profiles[role] = pick_paseo_profile(by_name, name)
+        else:
+            new_profiles = load_profiles(role_map=role_map, by_name=by_name)
+        for role, field, value in field_sets:
+            new_profiles[role][field] = value
+        new_profiles = {role: normalize_profile(new_profiles[role], role) for role in PROFILE_ROLES}
+    warnings = profile_warnings(new_profiles)
+    if not approved:
+        write_json(folder / "profiles.json", new_profiles)
+        return {"goal": args.goal, "profiles": new_profiles, "applied": "saved", "warnings": warnings}
+    write_json(folder / "inbox" / f"{time.time_ns()}.json", {"type": "profiles", "profiles": new_profiles})
+    extra = {"runner": "stopped"} if (folder / "stop").exists() else launch(store, args.goal)
+    return {"goal": args.goal, "profiles": new_profiles, "applied": "queued", "warnings": warnings, **extra}
 
 
 def cmd_policy(args, store):
@@ -1490,7 +1743,7 @@ def cmd_draft(args, store):
     contract = parse_contract(args.input)
     contract["policy"] = validate_policy(store.policy())
     validate_contract(contract)
-    load_profiles()
+    profiles = goal_profiles(store, contract["goal"])
     origin = out(["git", "remote", "get-url", "origin"], cwd=store.root).removesuffix(".git")
     need(re.search(rf"(^|[/:]){re.escape(contract['repo'])}$", origin, re.IGNORECASE),
          f"origin is not {contract['repo']}")
@@ -1498,11 +1751,13 @@ def cmd_draft(args, store):
     if (folder / "state.json").exists():
         need(args.amend, f"goal {contract['goal']} exists; pass --amend to change it")
     write_json(folder / "draft.json", contract)
+    warnings = [] if contract["policy"]["required_checks"] else [
+        "No required CI check is registered: every merge will ask the user. Register one with `policy`."]
+    warnings += profile_warnings(profiles)
     return {"goal": contract["goal"], "digest": digest(contract), "issues": len(contract["issues"]),
             "merge_deploys": contract["policy"]["merge_deploys"],
             "critique": "not needed" if args.amend else critique_status(folder, contract),
-            "warnings": [] if contract["policy"]["required_checks"] else
-            ["No required CI check is registered: every merge will ask the user. Register one with `policy`."]}
+            "warnings": warnings}
 
 
 def critique_status(folder, contract):
@@ -1514,7 +1769,7 @@ def critique_status(folder, contract):
 
 
 def cmd_critique(args, store):
-    """Let another model check the draft before the user sees it. Run again while it reports running."""
+    """Let a fresh planner session check the draft before the user sees it. Run again while it reports running."""
     folder = store.dir(args.goal)
     need((folder / "draft.json").exists(), f"no draft for {args.goal}")
     with lock(folder / "critique.lock"):
@@ -1551,14 +1806,17 @@ def cmd_approve(args, store):
         (folder / "draft.json").unlink()
         return {"goal": args.goal, "amended": True, **launch(store, args.goal)}
     need(critique_status(folder, contract) != "required",
-         f"another model has not checked this contract; run `critique {args.goal}` and show the result to the user")
+         f"this contract has not been critiqued yet; run `critique {args.goal}` and show the result to the user")
+    profiles = goal_profiles(store, args.goal)
     write_json(folder / "contract.json", contract)
     write_json(folder / "state.json", {
         "goal": args.goal, "contract_digest": args.digest, "approved_at": now(), "phase": "running", "halted": None,
-        "lead": os.environ.get("PASEO_AGENT_ID"), "profiles": load_profiles(), "questions": [], "notified": [],
+        "lead": os.environ.get("PASEO_AGENT_ID"), "profiles": profiles, "questions": [], "notified": [],
         "check": None, "outbox": [], "issues": {item["key"]: new_issue_state() for item in contract["issues"]}})
     (folder / "draft.json").unlink()
-    store.event(args.goal, kind="approved", digest=args.digest)
+    (folder / "profiles.json").unlink(missing_ok=True)
+    store.event(args.goal, kind="approved", digest=args.digest,
+                profiles={role: format_profile(profiles[role]) for role in PROFILE_ROLES})
     return {"goal": args.goal, "approved": True, "digest": args.digest}
 
 
@@ -1682,9 +1940,11 @@ def cmd_status(args, store):
                   "text": clip(item["text"], 500), "options": [clip(option, 160) for option in item["options"][:4]],
                   "recommendation": clip(item["recommendation"], 240)}
                  for item in state["questions"] if item["answer"] is None]
+    profiles = pending_profiles(store.dir(args.goal), state)
     return {"goal": args.goal, "phase": state["phase"], **attention(store, args.goal), "halted": state["halted"],
-            "goal_check": (state.get("check") or {}).get("result"), "runner": running(store, args.goal), "issues": issues, "questions": questions[:5],
-            "more_questions": max(0, len(questions) - 5)}
+            "goal_check": (state.get("check") or {}).get("result"), "runner": running(store, args.goal),
+            "profiles": {role: format_profile(profiles[role]) for role in PROFILE_ROLES},
+            "issues": issues, "questions": questions[:5], "more_questions": max(0, len(questions) - 5)}
 
 
 def phase_minutes(events, key):
@@ -1733,10 +1993,14 @@ def cmd_report(args, store):
     started = datetime.fromisoformat(state["approved_at"])
     minutes = round((datetime.fromisoformat(events[-1]["at"]) - started).total_seconds() / 60)
     waiting = waiting_minutes(events)
+    profile_changes = [{"at": entry["at"], "profiles": entry["profiles"]}
+                       for entry in events if entry["kind"] == "profiles"]
     return {"goal": args.goal, "title": contract["title"], "outcome": contract["outcome"], "phase": state["phase"],
             "minutes": minutes, "waiting_minutes": waiting, "working_minutes": minutes - waiting,
             "turns": sum(item["kind"] == "turn" for item in events),
             "user_questions": len(state["questions"]), "halted": state["halted"],
+            "profiles": {role: format_profile(state["profiles"][role]) for role in PROFILE_ROLES},
+            **({"profile_changes": profile_changes} if profile_changes else {}),
             "goal_check": {name: (state.get("check") or {}).get(name) for name in
                            ("result", "sha", "criteria", "findings")},
             "issues": {key: {"phase": item["phase"], "issue": item["number"], "pr": item["pr"],
@@ -1774,7 +2038,12 @@ def cmd_cleanup(args, store):
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     commands = parser.add_subparsers(dest="command", required=True)
-    commands.add_parser("profiles")
+    profiles_cmd = commands.add_parser("profiles", help="show or override agent profiles")
+    profiles_cmd.add_argument("goal", nargs="?")
+    profiles_cmd.add_argument("--role", action="append", default=[], metavar="ROLE=PROFILE")
+    profiles_cmd.add_argument("--set", dest="sets", action="append", default=[], metavar="ROLE.FIELD=VALUE")
+    profiles_cmd.add_argument("--reload", action="store_true")
+    profiles_cmd.add_argument("--reset", action="store_true")
     policy = commands.add_parser("policy", help="show or set this repository's merge policy")
     policy.add_argument("--merge-deploys", choices=("yes", "no", "unknown"))
     policy.add_argument("--evidence")
@@ -1784,7 +2053,7 @@ def main(argv=None):
     draft = commands.add_parser("draft", help="validate a contract and print its digest")
     draft.add_argument("--input", default="-")
     draft.add_argument("--amend", action="store_true")
-    critique = commands.add_parser("critique", help="let another model check the draft before approval")
+    critique = commands.add_parser("critique", help="let a fresh planner session check the draft before approval")
     critique.add_argument("goal")
     critique.add_argument("--wait", type=int, default=CRITIQUE_WAIT, metavar="SECONDS")
     approve = commands.add_parser("approve", help="freeze the draft the user approved")

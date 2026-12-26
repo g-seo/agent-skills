@@ -1167,9 +1167,10 @@ class Contracts(Base):
         self.assertIn("origin is not", self.call("draft", stdin=json.dumps(contract(repo="x/y")), ok=False))
         path = Path(os.environ["PASEO_HOME"]) / "config.json"
         config = g.read_json(path)
-        config["daemon"]["agentProfiles"].pop()
+        config["daemon"]["agentProfiles"] = [item for item in config["daemon"]["agentProfiles"]
+                                             if item["name"] != "reviewer"]
         g.write_json(path, config)
-        self.assertIn("re-reviewer", self.call("draft", stdin=json.dumps(contract()), ok=False))
+        self.assertIn("reviewer", self.call("draft", stdin=json.dumps(contract()), ok=False))
 
     def test_policy_needs_evidence_for_no_deploy(self):
         (self.store.base / "goal-policy.json").unlink()
@@ -1272,6 +1273,165 @@ class Output(Base):
         self.assertEqual((result["agents_archived"], len(result["worktrees_removed"])), (3, 1))
         self.assertTrue(all(agent["archived"] for agent in self.pull()["agents"]))
         self.assertEqual(self.git("worktree", "list").count("\n"), 0)
+
+
+class Profiles(Base):
+    def set_paseo_profiles(self, entries):
+        path = Path(os.environ["PASEO_HOME"]) / "config.json"
+        g.write_json(path, {"daemon": {"agentProfiles": entries}})
+
+    def test_optional_profile_fields_and_rereviewer_fallback(self):
+        self.set_paseo_profiles([
+            {"name": "planner", "provider": "claude", "model": "opus", "modeId": "plan", "thinkingOptionId": None},
+            {"name": "worker", "provider": "codex", "model": "gpt", "modeId": "", "thinkingOptionId": ""},
+            {"name": "reviewer", "provider": "claude", "model": "opus", "modeId": "auto"},
+        ])
+        info = self.call("profiles")
+        self.assertEqual(info["warnings"], [])
+        self.assertEqual(info["profiles"]["re-reviewer"], info["profiles"]["reviewer"])
+        self.assertIsNone(info["profiles"]["worker"]["thinkingOptionId"])
+        self.begin(contract(), {"A/review-1": {"value": Review.BLOCK}})
+        self.drive()
+        self.assertEqual(self.phase("A"), "merged")
+        worker, = self.agents("impl")
+        self.assertNotIn("--thinking", worker["args"])
+        self.assertNotIn("--mode", worker["args"])
+        again, = self.agents("rereview")
+        self.assertEqual((again["provider"], again["model"], again["mode"], again["thinking"]),
+                         ("claude", "opus", "auto", None))
+
+    def test_same_model_for_all_roles_via_custom_profile_before_draft(self):
+        self.set_paseo_profiles([
+            {"name": "claude-only", "provider": "claude", "model": "opus-5", "modeId": "auto",
+             "thinkingOptionId": "high"},
+        ])
+        inspect = self.call("profiles")
+        self.assertIn("claude-only", inspect["available"])
+        self.assertTrue(any("missing default" in item for item in inspect["warnings"]))
+        self.assertIn("planner", self.call("draft", stdin=json.dumps(contract()), ok=False))
+        saved = self.call("profiles", "demo-goal", "--role", "all=claude-only", "--set", "re-reviewer.effort=medium")
+        self.assertEqual(saved["applied"], "saved")
+        draft = self.call("draft", stdin=json.dumps(contract()))
+        for _ in range(5):
+            if self.call("critique", "demo-goal", "--wait", "0")["critique"] == "done":
+                break
+        self.call("approve", "demo-goal", "--digest", draft["digest"])
+        self.change(script={"A/review-1": {"value": Review.BLOCK}})
+        self.drive()
+        self.assertEqual(self.phase("A"), "merged")
+        self.assertTrue(all(agent["model"] == "opus-5" for agent in self.pull()["agents"]))
+        self.assertEqual(self.agents("critique")[0]["model"], "opus-5")
+        self.assertEqual(self.agents("rereview")[0]["thinking"], "medium")
+        review_prompt = self.agents("review")[0]["prompts"][0]
+        self.assertNotIn("PLAN-SECRET", review_prompt)
+        self.assertNotIn("IMPL-SECRET", review_prompt)
+        report = self.call("report", "demo-goal")
+        self.assertEqual(report["profiles"]["worker"], "claude/opus-5 (high, auto)")
+        self.assertEqual(report["profiles"]["re-reviewer"], "claude/opus-5 (medium, auto)")
+
+    def test_readonly_mode_warnings_and_field_validation(self):
+        self.call("profiles", "demo-goal", "--set", "planner.mode=plan", "--set", "worker.mode=plan",
+                  "--set", "reviewer.mode=read-only")
+        draft = self.call("draft", stdin=json.dumps(contract()))
+        self.assertTrue(any("worker uses mode 'plan'" in item for item in draft["warnings"]))
+        self.assertTrue(any("reviewer uses mode 'read-only'" in item for item in draft["warnings"]))
+        self.assertFalse(any("planner uses mode" in item for item in draft["warnings"]))
+        # Clearing optional effort works while literal mode=default is preserved.
+        updated = self.call("profiles", "demo-goal", "--set", "worker.mode=default", "--set", "worker.effort=unset",
+                            "--set", "reviewer.mode=auto")
+        self.assertEqual(updated["warnings"], [])
+        self.assertEqual(updated["profiles"]["worker"]["modeId"], "default")
+        self.assertIsNone(updated["profiles"]["worker"]["thinkingOptionId"])
+        # Reset removes pre-approval overrides.
+        reset = self.call("profiles", "demo-goal", "--reset")
+        self.assertEqual(reset["applied"], "reset")
+        self.assertEqual(reset["profiles"]["worker"]["thinkingOptionId"], "medium")
+        # Invalid flags are refused.
+        for bad in (("--set", "worker.effort=high"), ("demo-goal", "--role", "boss=worker"),
+                    ("demo-goal", "--set", "worker.bogus=1"), ("demo-goal", "--set", "worker.provider="),
+                    ("demo-goal", "--reset", "--set", "worker.effort=low")):
+            with self.subTest(bad=bad):
+                self.call("profiles", *bad, ok=False)
+
+    def test_mid_goal_worker_switch_starts_fresh_worker_for_repair(self):
+        self.begin(contract(), {"A/review-1": {"value": Review.BLOCK}})
+        self.drive(until=lambda: self.phase("A") == "review")
+        self.assertEqual(self.agents("impl")[0]["model"], "model-worker")
+        # Chained updates before a tick compose cleanly and show up in status immediately.
+        self.call("profiles", "demo-goal", "--role", "worker=reviewer")
+        self.call("profiles", "demo-goal", "--set", "worker.effort=low")
+        self.assertIn("model-reviewer (low, auto)", self.call("status", "demo-goal")["profiles"]["worker"])
+        self.drive()
+        self.assertEqual(self.phase("A"), "merged")
+        workers = self.agents("impl")
+        self.assertEqual([w["labels"]["goal-turn"] for w in workers], ["impl-1", "impl-2"])
+        self.assertEqual((workers[0]["model"], workers[1]["model"], workers[1]["thinking"]),
+                         ("model-worker", "model-reviewer", "low"))
+        # Fresh worker gets full implement brief with plan and review findings.
+        self.assertIn("## Plan", workers[1]["prompts"][0])
+        self.assertIn("BOOM", workers[1]["prompts"][0])
+        report = self.call("report", "demo-goal")
+        self.assertEqual(report["profiles"]["worker"], "p/model-reviewer (low, auto)")
+        self.assertTrue(report["profile_changes"])
+        events = [json.loads(line) for line in (self.store.dir("demo-goal") / "events.jsonl").read_text().splitlines()]
+        turn_profiles = {entry["turn"]: entry["profile"] for entry in events if entry["kind"] == "turn"}
+        self.assertEqual(turn_profiles["impl-1"], "p/model-worker (medium, auto)")
+        self.assertEqual(turn_profiles["impl-2"], "p/model-reviewer (low, auto)")
+        # Inspecting an approved goal's profiles works even if Paseo config is temporarily unreadable.
+        (Path(os.environ["PASEO_HOME"]) / "config.json").unlink()
+        shown = self.call("profiles", "demo-goal")
+        self.assertEqual(shown["profiles"]["worker"]["model"], "model-reviewer")
+        self.assertEqual(shown["available"], {})
+
+    def test_mid_turn_worker_switch_lets_current_turn_finish_then_switches(self):
+        self.begin(contract(), {"A/review-1": {"value": Review.BLOCK}})
+        self.drive(until=lambda: self.phase("A") == "implement")
+        self.change(hold=True)
+        self.tick()
+        self.assertEqual(len(self.agents("impl")), 1)
+        self.call("profiles", "demo-goal", "--role", "worker=reviewer")
+        self.tick()
+        # In-flight worker is not archived; it finishes normally.
+        self.assertFalse(self.agents("impl")[0]["archived"])
+        world = self.pull()
+        agent = next(a for a in world["agents"] if a["labels"]["goal-turn"] == "impl-1")
+        agent["status"] = "idle"
+        agent["items"].append({"type": "assistant_message", "text": fake.reply(world, agent, agent["prompts"][0])})
+        world["hold"] = False
+        self.put()
+        self.drive()
+        self.assertEqual(self.phase("A"), "merged")
+        workers = self.agents("impl")
+        self.assertEqual([w["model"] for w in workers], ["model-worker", "model-reviewer"])
+
+    def test_mid_goal_reload_and_backoff_recovery_and_stopped_goal(self):
+        self.begin(contract(), {"A/review-1": {"value": Review.BLOCK}})
+        self.drive(until=lambda: self.phase("A") == "review")
+        # Edit Paseo config directly and reload mid-goal.
+        self.set_paseo_profiles([
+            {"name": "planner", "provider": "p", "model": "model-planner", "modeId": "auto", "thinkingOptionId": "high"},
+            {"name": "worker", "provider": "p", "model": "model-worker-v2", "modeId": "auto", "thinkingOptionId": "xhigh"},
+            {"name": "reviewer", "provider": "p", "model": "model-reviewer", "modeId": "auto", "thinkingOptionId": "high"},
+            {"name": "re-reviewer", "provider": "p", "model": "model-rereview-v2", "modeId": "auto", "thinkingOptionId": "low"},
+        ])
+        # Simulate send failure on old worker -> backoff -> reload clears backoff and starts fresh worker.
+        self.change(fail=["paseo send"])
+        self.drive(until=lambda: self.phase("A") == "implement")
+        self.tick()
+        self.assertTrue(self.state()["issues"]["A"]["retry_at"])
+        self.change(fail=[])
+        reloaded = self.call("profiles", "demo-goal", "--reload")
+        self.assertEqual(reloaded["applied"], "queued")
+        self.drive()
+        self.assertEqual(self.phase("A"), "merged")
+        workers = self.agents("impl")
+        self.assertEqual((workers[-1]["model"], workers[-1]["thinking"]), ("model-worker-v2", "xhigh"))
+        again, = self.agents("rereview")
+        self.assertEqual((again["model"], again["thinking"]), ("model-rereview-v2", "low"))
+        # Stopped goal queues without resuming.
+        self.call("stop", "demo-goal")
+        stopped = self.call("profiles", "demo-goal", "--set", "all.effort=medium")
+        self.assertEqual(stopped["runner"], "stopped")
 
 
 if __name__ == "__main__":

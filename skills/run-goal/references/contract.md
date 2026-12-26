@@ -83,7 +83,18 @@ Agents run without GitHub login, push target, SSH or Railway token. This limits 
 
 ## Profiles
 
-`planner` (also the critique), `worker`, `reviewer` (also the goal check) and `re-reviewer` come from `daemon.agentProfiles` in the Paseo configuration and are copied into the goal at approval. A missing profile is an error. `lead` is the profile of this conversation.
+`planner` (also the critique), `worker`, `reviewer` (also the goal check) and `re-reviewer` are read by default from `daemon.agentProfiles` in the Paseo configuration and copied into the goal at approval. If `re-reviewer` is absent from Paseo, it falls back to `reviewer`. `lead` is the usual profile for the conversation, but any profile works.
+
+Only `provider` is required on a profile; `model`, `modeId` and `thinkingOptionId` are optional, and omitted values leave the corresponding `paseo run` flag unset so Paseo uses the provider default. Roles may share the same provider and model (including `worker` and `reviewer`): independence comes from separate sessions, throwaway worktrees and context isolation. Using a read-only mode (`plan`, `read-only`) on `worker`, `reviewer` or `re-reviewer` produces a warning in `profiles` and `draft`.
+
+Use `goalctl.py profiles [goal]` to inspect resolved profiles, available Paseo profiles and warnings, or to override roles for one goal before approval or mid-run without amending the contract:
+
+- `--role ROLE=PROFILE`: map `planner`, `worker`, `reviewer`, `re-reviewer` or `all` to any named Paseo profile.
+- `--set ROLE.FIELD=VALUE`: override `provider`, `model`, `mode` or `effort` (`thinking`) for a role or `all`. Set an optional field to `""`, `-` or `unset` to clear it; literal `default` is preserved.
+- `--reload`: reload base profiles from current Paseo configuration (before applying any `--role` or `--set` in the same command).
+- `--reset`: revert to current Paseo defaults (and remove pre-approval overrides).
+
+Pre-approval overrides apply to `critique` and are copied into `state.json` at `approve`. Mid-goal updates go through the runner inbox, apply to future turns (in-flight turns finish normally), and clear retry backoff; changing `worker` starts a fresh worker session on the next implement/repair turn. Active profiles appear in `status` and `report`.
 
 ## State
 
