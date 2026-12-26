@@ -47,7 +47,7 @@ sed "s|@AGENT_SKILLS@|$PWD|g" templates/codex/agent-workflow.rules > ~/.codex/ru
 
 ### 기존 프로젝트: `$run-goal`
 
-Paseo의 `lead` 프로필로 대화를 열고 목표를 말한다.
+Paseo에서 대화를 열고 목표를 말한다(보통 `lead` 프로필을 쓰지만 다른 프로필도 가능하다).
 
 ```text
 $run-goal 목록에서 선택한 필터가 새로고침 후에도 유지되게 해줘.
@@ -59,7 +59,7 @@ $run-goal resume <goal-id>
 
 ```text
 ① 대화   에이전트가 조사하고 필요한 결정만 모아서 묻는다
-② 계약   다른 모델이 빠진 결정과 약한 완료 기준을 찾고, 보완한 계약을 한 번 승인받는다
+② 계약   독립된 planner 세션이 빠진 결정과 약한 완료 기준을 찾고, 보완한 계약을 한 번 승인받는다
 ③ 배정   실행기가 이슈와 worktree를 만든다. 독립이면 동시에, 의존하거나 같은 파일을 쓰면 차례로
 ④ 계획   planner가 최신 base에서 이슈별 계획을 세운다
 ⑤ 구현   worker가 구현, 테스트, 커밋한다
@@ -77,15 +77,15 @@ $run-goal resume <goal-id>
 - 필수 CI가 등록되지 않은 저장소는 병합할 때마다 묻는다. 병합 후 기본 브랜치의 CI가 실패하면 나머지 병합과 새 이슈를 멈추고 묻는다.
 - 병합이 곧 배포인 저장소이거나 알 수 없으면 병합 전에 묻는다. 병합 커밋에 예상 밖 배포 흔적이 생기면 나머지 병합을 멈춘다. 첫 병합의 배포 자체를 막지는 못한다.
 - 상태 관리, 대기, GitHub 작업은 스크립트가 한다. 모델은 계획, 구현, 리뷰에만 쓴다. 실행기는 대화 세션이 끝나도 계속 돌고, 다시 시작해도 이슈, PR, 작업자를 중복해서 만들지 않는다.
-- 모델은 Paseo의 에이전트 프로필에서 바꾼다. 진행 중인 목표는 승인 당시 설정을 유지한다.
+- 모델·추론 강도(effort)·모드는 고정되어 있지 않다. Paseo의 에이전트 프로필을 직접 수정하거나(`thinkingOptionId`·`modeId` 생략 가능, `re-reviewer` 미정의 시 `reviewer` 재사용, 토큰 상황에 따라 `worker`와 `reviewer`에 같은 모델 지정 가능), 목표 시작 전·실행 도중 `goalctl.py profiles <goal>`(`--role`, `--set`, `--reload`)로 계약 수정 없이 목표별 오버라이드·전환이 가능하다. 아래 표는 예시 구성이다.
 
-| 프로필 | 역할 | 기본 모델 | 추론 강도 | 모드 |
+| 프로필 | 역할 | 예시 모델 | 추론 강도 | 모드 |
 | --- | --- | --- | --- | --- |
-| `lead` | 대화, 계약, 보고, 배포 | Gemini 4 Neon | high | auto |
+| `lead` | 대화, 계약, 보고, 배포 (선택) | Gemini 4 Neon | high | auto |
 | `planner` | 승인 전 계약 검토, 이슈별 계획 | Opus 5.5 | high | plan |
 | `worker` | 구현, 수리 | GPT-6.2 Sol | medium | auto-review |
 | `reviewer` | 첫 리뷰, 최종 목표 확인 | Opus 5.5 | high | auto |
-| `re-reviewer` | 수정분 재리뷰 | Opus 5.5 | medium | auto |
+| `re-reviewer` | 수정분 재리뷰 (생략 시 `reviewer` 사용) | Opus 5.5 | medium | auto |
 
 [계약 형식과 실행기 동작](skills/run-goal/references/contract.md)
 

@@ -80,8 +80,9 @@ def paseo(world, args):
                  "labels": dict(item.split("=", 1) for item in options(args, "--label")),
                  "env": dict(item.split("=", 1) for item in options(args, "--env")),
                  "caller": world["env"].get("PASEO_AGENT_ID"), "status": "idle", "archived": False, "items": [],
-                 "model": option(args, "--model"), "mode": option(args, "--mode"),
-                 "thinking": option(args, "--thinking"), "prompts": [args[-1]], "workspaceId": "w1"}
+                 "provider": option(args, "--provider"), "model": option(args, "--model"),
+                 "mode": option(args, "--mode"), "thinking": option(args, "--thinking"), "args": args,
+                 "prompts": [args[-1]], "workspaceId": "w1"}
         world["agents"].append(agent)
         if not world.get("wrong_cwd"):
             deliver(world, agent, args[-1])
