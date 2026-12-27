@@ -44,10 +44,13 @@ def reply(world, agent, prompt):
             (Path(cwd) / name).parent.mkdir(parents=True, exist_ok=True)
             if act.get("delete"):
                 git("rm", "-q", act["delete"], cwd=cwd)
-            with open(Path(cwd) / name, "a", encoding="utf-8") as stream:
-                stream.write(act.get("content", f"{key} {role}-{count}\n"))
+            if not act.get("delete") or act.get("content") is not None:
+                mode = "w" if act.get("overwrite") else "a"
+                with open(Path(cwd) / name, mode, encoding="utf-8") as stream:
+                    stream.write(act.get("content", f"{key} {role}-{count}\n"))
+                if not act.get("dirty"):
+                    git("add", name, cwd=cwd)
             if not act.get("dirty"):
-                git("add", name, cwd=cwd)
                 git("commit", "-qm", f"{key} {count}", cwd=cwd)
         value = {"status": "done", "cwd": cwd, "start_sha": head, "head_sha": git("rev-parse", "HEAD", cwd=cwd),
                  "summary": "IMPL-SECRET", "tests": ["true: ok"], "real_check": "ran it", "decisions": [],

@@ -35,7 +35,7 @@ You are the only writer in this worktree. Do not push, open or edit PRs or issue
 3. Check the real behavior once (run the program, endpoint or page). If that is impossible here, give the specific reason. When only a check cannot run because this session lacks a service, port or network access, finish the work and name the check and the error in `tests`; the reviewer runs it.
 4. Review your own diff against every criterion and decision, then commit only the intended files in small commits. Leave the worktree clean.
 
-Decide ordinary details yourself and record them with category `normal` and a `choice`. Report `blocked` with a `question` when the plan cannot work or a decision is `data_loss`, `security`, `privacy_legal`, `cost`, `compatibility` or `contract_change`. Use category `environment` only when you cannot finish the work itself without such a service, port or access; name what is missing and the error. Before you report `blocked`, commit or revert your edits.
+Decide ordinary details yourself and record them with category `normal` and a `choice`. Report `blocked` with a `question` when the plan cannot work or a decision is `product_behavior`, `data_loss`, `security`, `privacy_legal`, `cost`, `compatibility`, `rollout` or `contract_change`. Use category `environment` only when you cannot finish the work itself without such a service, port or access; name what is missing and the error. Before you report `blocked`, commit or revert your edits.
 
 `start_sha` is the HEAD you were assigned. `head_sha` is the final HEAD. Reply with exactly one JSON object and nothing else:
 

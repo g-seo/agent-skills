@@ -40,9 +40,9 @@ MAX_SYNCS = 5
 TURN_ALERT_SECONDS = 1800
 NO_CHECKS_GRACE = 90
 CRITIQUE_WAIT = 240
-ROLES = {"plan": "planner", "impl": "worker", "review": "reviewer", "rereview": "re-reviewer",
-         "critique": "planner", "goal": "reviewer"}
-CRITICAL = {"data_loss", "security", "privacy_legal", "cost", "compatibility", "contract_change"}
+ROLES = {"plan": "planner", "impl": "worker", "review": "reviewer", "critique": "planner", "goal": "reviewer"}
+CRITICAL = {"product_behavior", "data_loss", "security", "privacy_legal", "cost", "compatibility", "rollout",
+            "contract_change"}
 ACTIVE = {"setup", "plan", "implement", "publish", "ci", "review", "merge", "verify"}
 TERMINAL = {"merged", "stopped"}
 CI_FAIL = {"FAILURE", "ERROR"}
@@ -241,7 +241,7 @@ def validate_policy(policy):
 
 
 def acceptance_text(issue):
-    """One rendering for the GitHub issue, the plan, the implementation and both reviews."""
+    """One rendering for the GitHub issue, the plan, the implementation and the review."""
     return "\n".join(f"- {item['id']}\n  - Given: {item['given']}\n  - When: {item['when']}\n"
                      f"  - Then: {item['then']}\n  - Check: {item['check']}" for item in issue["acceptance"])
 
@@ -379,8 +379,8 @@ def new_check_state(previous=None):
 def new_issue_state():
     return {"phase": "waiting", "number": None, "worktree": None, "branch": None, "pr": None, "sha": None,
             "impl": None, "turn": None, "counts": {}, "plan": None, "mode": "implement", "repairs": 0, "replans": 0,
-            "consults": 0, "syncs": 0, "findings": [], "notes": [], "criteria": {}, "claims": [],
-            "reviewed_sha": None, "passed_sha": None, "merge_approved": None, "scope": "full", "tripwire": None,
+            "consults": 0, "syncs": 0, "findings": [], "notes": [], "criteria": {},
+            "reviewed_sha": None, "passed_sha": None, "merge_approved": None, "tripwire": None,
             "decisions": [], "nonblocking": [], "report": None, "pushed_at": None, "merge_sha": None,
             "merged_at": None, "base_ci": None, "errors": 0, "retry_at": None, "reason": None}
 
@@ -456,7 +456,7 @@ REPLY = {
     "review": {"sha": str, "verdict": str, "criteria": list, "blocking": list, "nonblocking": list,
                "decisions": list},
 }
-REPLY["rereview"] = REPLY["goal"] = REPLY["review"]
+REPLY["goal"] = REPLY["review"]
 REPLY["critique"] = {"missing_decisions": list, "weak_criteria": list, "contradictions": list}
 
 
@@ -472,11 +472,17 @@ def reply_problem(role, value):
         # Only a blocked worker reports its environment; it is not a decision about the product.
         if item["category"] not in CRITICAL | {"normal"} | ({"environment"} if item is value.get("question") else set()):
             return f"unknown decision category {item['category']!r}"
+        if role == "plan" and item["category"] in CRITICAL:
+            options = item.get("options")
+            if not isinstance(options, list) or len(options) < 2 or not all(isinstance(o, str) and o.strip() for o in options):
+                return "each user decision in a plan needs at least two concrete options"
+            if not str(item.get("recommendation") or "").strip():
+                return "each user decision in a plan needs a recommendation"
     if role == "impl" and value["status"] not in ("done", "blocked"):
         return "status must be done or blocked"
     if role == "impl" and value["status"] == "blocked" and not value["question"]:
         return "blocked needs a question"
-    if role in ("review", "rereview", "goal"):
+    if role in ("review", "goal"):
         if value["verdict"] not in ("PASS", "FAIL"):
             return "verdict must be PASS or FAIL"
         if any(not isinstance(item, dict) or item.get("status") not in ("pass", "fail", "unverified", "environment")
@@ -546,7 +552,7 @@ class Runner:
                                         "options": list(options), "recommendation": recommendation,
                                         "resume": resume, "grant": grant, "answer": None})
         self.event("question", key, id=ident, category=category)
-        if key:
+        if key and self.state["issues"][key]["phase"] != "question":
             self.move(key, "question", reason=clip(text, 300))
         self.notify(ident, f"{ident}{f' on {key}' if key else ''} needs the user ({kind}, {category}): {text}")
 
@@ -596,6 +602,8 @@ class Runner:
             item["merge_approved"] = item["sha"]
         if question["kind"] == "decision":
             item["notes"].append(f"User answer to {question['id']} ({question['text']}): {value['text']}")
+        if any(entry["issue"] == key and entry["answer"] is None for entry in self.state["questions"]):
+            return
         item["turn"] = None
         self.move(key, question["resume"], reason=None)
 
@@ -629,8 +637,8 @@ class Runner:
                 self.drop_agent(item)
                 self.event("phase", key, frm=item["phase"], to="waiting")
                 item.update(phase="waiting", plan=None, mode="implement", repairs=0, replans=0, consults=0, syncs=0,
-                            findings=[], claims=[], criteria={}, reviewed_sha=None, passed_sha=None,
-                            merge_approved=None, scope="full", reason=None, errors=0, retry_at=None,
+                            findings=[], criteria={}, reviewed_sha=None, passed_sha=None,
+                            merge_approved=None, reason=None, errors=0, retry_at=None,
                             notes=["The user approved an amended contract for this issue."])
                 for question in self.state["questions"]:
                     if question["issue"] == key and question["answer"] is None:
@@ -1000,14 +1008,15 @@ class Runner:
     def decisions(self, key, item, reply, resume):
         """Log ordinary decisions; stop the issue for critical ones. True when it must wait."""
         critical = [entry for entry in reply["decisions"] if entry["category"] in CRITICAL]
-        item["decisions"] += [entry for entry in reply["decisions"] if entry["category"] == "normal"]
         if not critical:
+            item["decisions"] += [entry for entry in reply["decisions"] if entry["category"] == "normal"]
             return False
-        first = critical[0]
-        text = "; ".join(entry["question"] for entry in critical)
-        self.ask(key, "decision", text, resume, first["category"],
-                 [str(option) for entry in critical for option in entry.get("options", [])],
-                 "; ".join(str(entry.get("recommendation", "")) for entry in critical))
+        for entry in critical:
+            reason = str(entry.get("reason") or "").strip()
+            text = f"{entry['question']} (Why: {reason})" if reason else entry["question"]
+            self.ask(key, "decision", text, resume, entry["category"],
+                     [str(option) for option in entry.get("options", [])],
+                     str(entry.get("recommendation") or ""))
         return True
 
     def context(self, key, item, issue):
@@ -1107,7 +1116,7 @@ class Runner:
             item["mode"] = "repair"
             self.move(key, "implement", turn=None)
         elif item["replans"] == 0:
-            item.update(replans=1, scope="full", criteria={}, claims=[], reviewed_sha=None)
+            item.update(replans=1, criteria={}, reviewed_sha=None, passed_sha=None)
             item["notes"].append("Earlier repairs failed. Find the shared cause and replace the approach if needed.")
             self.move(key, "plan", turn=None)
         else:
@@ -1137,8 +1146,8 @@ class Runner:
                           "--title", issue["title"], "--body-file", "-", stdin=body)
             item["pr"] = int(url.rstrip("/").rsplit("/", 1)[1])
             self.event("pr", key, number=item["pr"])
-        # CI and the review run at the same time; the merge needs both on this commit.
-        self.move(key, "ci" if item["passed_sha"] == item["sha"] else "review", pushed_at=time.time())
+        # The first push runs review and CI together; post-review repairs and base syncs go straight to CI.
+        self.move(key, "ci" if item["reviewed_sha"] else "review", pushed_at=time.time())
 
     def pr_view(self, item):
         return self.gh_json("pr", "view", item["pr"], "--repo", self.contract["repo"], "--json",
@@ -1182,7 +1191,7 @@ class Runner:
             raise GoalError(f"CI did not finish normally: {', '.join(name for name, _ in checks)}. "
                             "Rerun it on GitHub")
         elif result == "pass":
-            self.move(key, "merge" if item["passed_sha"] == item["sha"] else "review")
+            self.move(key, "merge" if item["reviewed_sha"] else "review")
         elif time.time() - item["pushed_at"] > 3600:
             self.notify(f"ci-{key}-{item['sha']}", f"{key} has waited over 60 minutes for checks: "
                         + ", ".join(name for name, _ in checks))
@@ -1198,19 +1207,18 @@ class Runner:
         return "Log tail:\n" + log[-5000:] if log else ""
 
     def sync_base(self, key, item):
-        """Bring the latest base into the branch. Its result needs CI and review again."""
+        """Bring the latest base into the branch. Its result needs CI again."""
         item["syncs"] += 1
         need(item["syncs"] <= MAX_SYNCS, f"{key} needed the base branch more than {MAX_SYNCS} times")
         self.fetch(item)
         if run(["git", "merge", "--no-edit", "-q", self.base_ref()], cwd=item["worktree"], check=False).returncode:
             run(["git", "merge", "--abort"], cwd=item["worktree"], check=False)
             self.event("conflict", key)
-            item["scope"] = "full"
             self.repair(key, item, [{"id": "BASE-1", "criterion": None, "text":
                                      f"Merge {self.base_ref()} (already fetched) and resolve the conflicts. "
                                      "Keep both sides' behavior."}], counted=False)
             return
-        item.update(sha=self.head(item), scope="full")
+        item.update(sha=self.head(item))
         self.event("synced", key, sha=item["sha"])
         self.move(key, "publish")
 
@@ -1220,41 +1228,25 @@ class Runner:
         if not item["turn"] and self.pushed_view(key, item) is None:
             return
         path = self.checkout(f"review-{self.goal}-{key}", item["sha"])
-        role = "rereview" if item["reviewed_sha"] else "review"
         self.fetch(item)
         base = self.merge_base(item, item["sha"])
-        delta = role == "rereview" and item["scope"] == "delta" and item["reviewed_sha"]
-        affected = [entry for entry in issue["acceptance"]
-                    if not delta or item["criteria"].get(entry["id"]) != "pass"
-                    or entry["id"] in {claim["criterion"] for claim in item["claims"]}]
         risks = self.risks(item, issue, base, item["sha"])
-        item["criteria"] = {ident: status for ident, status in item["criteria"].items()
-                            if not ident.startswith("RISK-") or ident in risks}
-        fresh = set(self.changed(item, item["reviewed_sha"], item["sha"])) if delta else set()
-        open_risks = {ident: entry for ident, entry in risks.items()
-                      if not delta or item["criteria"].get(ident) != "pass" or fresh & set(entry["paths"])}
         values = {**self.context(key, item, issue), "cwd": path, "merge_base": base,
-                  "range": f"{item['reviewed_sha']}..{item['sha']}" if delta else f"{base}..{item['sha']}",
-                  "full_range": f"{base}..{item['sha']}",
-                  "acceptance": acceptance_text({"acceptance": affected}) if affected else "- none beyond the claims",
-                  "risks": risk_text(open_risks), "claims": self.findings_text(item["claims"])}
-        reply = self.turn(key, role, render_brief(role, **values), path)
+                  "range": f"{base}..{item['sha']}", "risks": risk_text(risks)}
+        reply = self.turn(key, "review", render_brief("review", **values), path)
         if reply is None:
             return
         if reply["sha"] != item["sha"]:
             raise GoalError(f"review covered {reply['sha']}, PR head is {item['sha']}")
         view = self.pr_view(item)  # before the reply is consumed, so that a network error repeats nothing
-        wanted = {entry["id"] for entry in affected} | set(open_risks)
+        wanted = {entry["id"] for entry in issue["acceptance"]} | set(risks)
         got = {entry.get("id"): entry["status"] for entry in reply["criteria"]}
         run(["git", "worktree", "remove", "--force", path], cwd=self.store.root, check=False)
         item["turn"] = None
         item["nonblocking"] += [clip(json.dumps(entry, ensure_ascii=False), 400) for entry in reply["nonblocking"]]
         if self.decisions(key, item, reply, "review"):
             return
-        item["criteria"].update({ident: got.get(ident, "unverified") for ident in wanted})
-        item["criteria"].update({ident: status for ident, status in got.items()
-                                 if status != "pass" and ident in item["criteria"]})
-        item["reviewed_sha"] = item["sha"]
+        item["criteria"] = {ident: got.get(ident, "unverified") for ident in wanted}
         claims = [{"id": f"F{index}", "criterion": entry.get("criterion"),
                    "text": f"{entry.get('path', '')}:{entry.get('line', '')} {entry['scenario']}"}
                   for index, entry in enumerate(reply["blocking"], 1)]
@@ -1268,23 +1260,57 @@ class Runner:
         missing = [ident for ident, status in item["criteria"].items() if status == "environment"]
         all_pass = all(item["criteria"].get(entry["id"]) == "pass" for entry in issue["acceptance"])
         passed = reply["verdict"] == "PASS" and not claims and not missing and all_pass
-        self.event("review", key, role=role, sha=item["sha"], passed=passed, claims=len(claims))
+        self.event("review", key, role="review", sha=item["sha"], passed=passed, claims=len(claims))
         if passed:
-            item.update(claims=[], scope="delta")
-            self.move(key, "ci", passed_sha=item["sha"])
+            item.update(reviewed_sha=item["sha"], passed_sha=item["sha"])
+            self.move(key, "ci")
             return
-        item.update(claims=claims, scope="delta")
         if missing and not claims:
-            # No code change can fix this. The retry reviews only the checks that are left.
+            # No code change can fix this; leave reviewed_sha unset so retry runs review again.
+            item.update(reviewed_sha=None, passed_sha=None)
             why = "; ".join(f"{entry['id']}: {clip(entry['evidence'], 200)}" for entry in reply["criteria"]
                             if entry.get("id") in missing)
             raise GoalError(f"The review of PR #{item['pr']} found no defect but could not run "
                             f"{', '.join(missing)} in its environment. {why}")
+        # Leave reviewed_sha unset when an environment check could not run so it is reviewed after repair.
+        item.update(reviewed_sha=None if missing else item["sha"], passed_sha=None)
         # A check that is already red joins this repair; one that still runs is not worth the wait.
         result, checks = self.ci_result(item, view) if view["headRefOid"] == item["sha"] else ("wait", [])
         self.repair(key, item, claims + (self.ci_findings(checks) if result == "fail" else []))
 
     # -- merge
+
+    def repair_risks(self, item, base, risks):
+        """Runner checks that are still unpassed on HEAD or were touched again after the review."""
+        reviewed = item["reviewed_sha"]
+        if not reviewed or item["sha"] == item["passed_sha"]:
+            return {}
+        if item["sha"] == reviewed:
+            return {ident: entry for ident, entry in risks.items() if item["criteria"].get(ident) != "pass"}
+        delta_files = self.changed(item, reviewed, item["sha"])
+        old_base = self.merge_base(item, reviewed)
+        fresh = set(delta_files) | (set(self.changed(item, old_base, base)) if old_base != base else set())
+        found = {}
+        for ident, entry in risks.items():
+            if item["criteria"].get(ident) != "pass":
+                found[ident] = entry
+            elif ident == "RISK-TESTS":
+                touched = [path for path in entry["paths"] if path in delta_files and (
+                    delta_files[path][1] != "0" or delta_files[path][0] == "D" or any(
+                        line.startswith("+") and TEST_OFF.search(line) for line in
+                        self.git(item, "diff", "--no-renames", "-U0", f"{reviewed}..{item['sha']}", "--",
+                                 f":(literal){path}").splitlines()))]
+                if touched:
+                    found[ident] = {**entry, "paths": touched}
+            elif fresh & set(entry["paths"]):
+                found[ident] = {**entry, "paths": sorted(fresh & set(entry["paths"]))}
+        if old_base == base:
+            dropped = sorted(path for path, (kind, _) in delta_files.items()
+                             if kind == "D" and TEST_PATH.search(path))
+            if dropped:
+                paths = sorted(set(found.get("RISK-TESTS", {}).get("paths", [])) | set(dropped))
+                found["RISK-TESTS"] = {"paths": paths, "text": "Tests were deleted after the review."}
+        return found
 
     def on_merge(self, key, item, issue):
         if self.state["halted"]:
@@ -1293,11 +1319,13 @@ class Runner:
             return  # the previous merge has not passed its deployment check
         view = self.pr_view(item)
         if view["state"] == "MERGED":
-            need(view["headRefOid"] == item["passed_sha"], f"PR #{item['pr']} was merged at an unreviewed commit")
+            need(item["reviewed_sha"] and view["headRefOid"] == item["sha"],
+                 f"PR #{item['pr']} was merged at an unreviewed commit")
             self.merged(key, item, view)
             return
         need(view["state"] == "OPEN", f"PR #{item['pr']} is {view['state']}")
-        need(view["headRefOid"] == item["passed_sha"] == item["sha"], f"PR #{item['pr']} head changed after review")
+        need(item["reviewed_sha"] and view["headRefOid"] == item["sha"],
+             f"PR #{item['pr']} head changed after review")
         need(view["baseRefName"] == self.contract["base"], f"PR #{item['pr']} base changed")
         if view["mergeable"] == "UNKNOWN":
             return
@@ -1312,18 +1340,23 @@ class Runner:
         if result != "pass":
             need(result == "wait", f"CI is {result} at merge: {', '.join(name for name, _ in checks)}")
             return
+        risks = self.risks(item, issue, base, item["sha"])
+        item["criteria"] = {ident: status for ident, status in item["criteria"].items()
+                            if not ident.startswith("RISK-") or ident in risks}
         policy = self.contract["policy"]
-        reasons = self.merge_reasons(item, issue, base) if item.get("merge_approved") != item["sha"] else []
+        reasons = self.merge_reasons(item, issue, base, risks) if item.get("merge_approved") != item["sha"] else []
         if reasons:
-            self.ask(key, "gate", f"PR #{item['pr']} passed its review, but {'; '.join(text for _, text in reasons)}. "
-                     "Allow the merge?", "merge", reasons[0][0], grant="merge")
+            lead = (f"PR #{item['pr']} passed its review, but" if item["passed_sha"] == item["sha"]
+                    else f"PR #{item['pr']} needs approval before merge:")
+            self.ask(key, "gate", f"{lead} {'; '.join(text for _, text in reasons)}. Allow the merge?",
+                     "merge", reasons[0][0], grant="merge")
             return
         self.gh("pr", "merge", item["pr"], "--repo", self.contract["repo"], f"--{policy['merge_method']}",
-                "--match-head-commit", item["passed_sha"])
+                "--match-head-commit", item["sha"])
         self.merged(key, item, self.pr_view(item))
 
-    def merge_reasons(self, item, issue, base):
-        """Why a reviewed PR still needs the user, as (category, text)."""
+    def merge_reasons(self, item, issue, base, risks):
+        """Why a PR still needs the user before merge, as (category, text)."""
         policy, reasons = self.contract["policy"], []
         if policy["merge_deploys"] != "no":
             reasons.append(("deploy", f"a merge may deploy (merge_deploys={policy['merge_deploys']})"))
@@ -1331,6 +1364,15 @@ class Runner:
         if paths:
             reasons.append(("contract_change", "it changes CI or data paths that the approved contract does not name: "
                             + clip(", ".join(paths), 300)))
+        if item["sha"] == item["reviewed_sha"] and item["passed_sha"] != item["sha"]:
+            reasons.append(("normal", "the repair after a failed review made no new commit"))
+        open_risks = self.repair_risks(item, base, risks)
+        if open_risks:
+            summary = ", ".join(f"{ident} ({', '.join(entry['paths'][:5])})" for ident, entry in open_risks.items())
+            category = "security" if "RISK-GUARD" in open_risks else (
+                "data_loss" if "RISK-DATA" in open_risks else (
+                    "contract_change" if open_risks.keys() & {"RISK-CI", "RISK-SCOPE"} else "normal"))
+            reasons.append((category, "post-review changes have unreviewed runner checks: " + clip(summary, 300)))
         if not policy["required_checks"]:
             reasons.append(("normal", "no required CI check is registered for this repository"))
         if not self.contract["permissions"]["merge"]:
@@ -1373,7 +1415,7 @@ class Runner:
     def repeats_pr(self, item, pending):
         """True when the base runs only checks that already passed in the PR on the same content."""
         self.fetch(item)
-        if len({self.git(item, "rev-parse", f"{item[name]}^{{tree}}") for name in ("merge_sha", "passed_sha")}) > 1:
+        if len({self.git(item, "rev-parse", f"{item[name]}^{{tree}}") for name in ("merge_sha", "sha")}) > 1:
             return False
         values = {}
         for entry in self.pr_view(item)["statusCheckRollup"] or []:
@@ -1385,7 +1427,7 @@ class Runner:
         flows = [{entry["workflow_id"] for entry in self.gh_json(
             "api", f"repos/{self.contract['repo']}/actions/runs?head_sha={item[name]}&per_page=100")["workflow_runs"]
             if entry["event"] in events} for name, events in (("merge_sha", {"push"}),
-                                                              ("passed_sha", {"push", "pull_request"}))]
+                                                              ("sha", {"push", "pull_request"}))]
         return bool(flows[0]) and flows[0] <= flows[1]
 
     def check_base(self, key, item):
@@ -1509,7 +1551,7 @@ def critique_status(folder, contract):
     path = folder / "critique.json"
     state = read_json(path) if path.exists() else {}
     if not state.get("result"):
-        return "required"
+        return "required" if len(contract["issues"]) > 1 else "optional"
     return "done" if state["digest"] == digest(contract) else "done on an earlier draft"
 
 
