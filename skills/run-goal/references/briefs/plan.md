@@ -29,7 +29,7 @@ Work in `{{cwd}}` on branch `{{branch}}`. First run `pwd` and `git rev-parse HEA
 {{findings}}
 
 ## Output
-Choose the smallest change that meets every criterion. A less capable model implements it without this conversation, so name exact files, symbols, edge cases and the tests that prove each criterion.
+Choose the smallest change that meets every criterion. The implementer works in a fresh session without this conversation, so name exact files, symbols, edge cases and the tests that prove each criterion.
 
 - CI checks that gate the merge: {{ci}}. In `verify`, name the targeted tests and the fast lint and type checks. Leave the full test suite to CI; include it only when this says `none`.
 - When the change adds a fixed delay, such as pacing or a retry wait, plan a way to shorten it in tests and checks.
