@@ -63,8 +63,7 @@ class Base(unittest.TestCase):
         home.mkdir()
         (home / "config.json").write_text(json.dumps({"daemon": {"agentProfiles": [
             {"name": name, "provider": "p", "model": f"model-{name}", "modeId": "auto", "thinkingOptionId": level}
-            for name, level in (("planner", "high"), ("worker", "medium"), ("reviewer", "high"),
-                                ("re-reviewer", "medium"))]}}))
+            for name, level in (("planner", "high"), ("worker", "medium"), ("reviewer", "high"))]}}))
         env = {"PASEO_HOME": str(home), "PASEO_AGENT_ID": "lead", "PASEO_WORKSPACE_ID": "w",
                "GIT_CONFIG_GLOBAL": str(self.tmp / "gitconfig"), "GIT_CONFIG_SYSTEM": "/dev/null"}
         (self.tmp / "gitconfig").write_text("[user]\nname=t\nemail=t@example.invalid\n[init]\ndefaultBranch=main\n")
@@ -136,7 +135,8 @@ class Base(unittest.TestCase):
         self.world.update(script=script or {}, **world)
         self.put()
         draft = self.call("draft", stdin=json.dumps(value))
-        self.critiqued(draft["digest"])
+        if draft["critique"] == "required":
+            self.critiqued(draft["digest"])
         self.call("approve", "demo-goal", "--digest", draft["digest"])
 
     def critiqued(self, digest):
@@ -257,40 +257,38 @@ class Review(Base):
     BLOCK = {"verdict": "FAIL", "blocking": [{"path": "a.txt", "line": 1, "scenario": "BOOM", "criterion": "AC-2"}],
              "criteria": [{"id": "AC-1", "status": "pass"}, {"id": "AC-2", "status": "fail"}]}
 
-    def test_failed_review_goes_to_the_same_worker_and_a_new_delta_reviewer(self):
+    def test_failed_review_goes_to_the_same_worker_and_merges_without_rereview(self):
         self.begin(contract(), {"A/review-1": {"value": self.BLOCK}})
         self.drive()
         self.assertEqual(self.phase("A"), "merged")
         worker, = self.agents("impl")
+        self.assertEqual(worker["thinking"], "medium")
         self.assertIn("BOOM", worker["prompts"][1])
-        again, = self.agents("rereview")
-        self.assertEqual((again["model"], again["thinking"]), ("model-re-reviewer", "medium"))
-        prompt = again["prompts"][0]
-        self.assertIn("BOOM", prompt)
-        self.assertIn("- AC-2", prompt)
-        self.assertNotIn("- AC-1", prompt)
-        first = self.agents("review-1")[0]
-        sha = json.loads(first["items"][-1]["text"].split("\n", 1)[1])["sha"]
-        self.assertIn(f"git diff {sha}..", prompt)
-        self.assertNotIn("PLAN-SECRET", prompt)
+        self.assertEqual(len(self.agents("review")), 1)
+        self.assertEqual(self.state()["issues"]["A"]["sha"], self.world["prs"][0]["head"])
 
-    def test_failure_without_a_new_commit_is_never_merged(self):
-        self.begin(contract(), {"A/review-1": {"value": self.BLOCK}, "A/impl-2": {"noop": True},
-                                "A/rereview-1": {"value": self.BLOCK}, "A/impl-3": {"noop": True},
-                                "A/rereview-2": {"value": self.BLOCK}, "A/review-2": {"value": self.BLOCK}})
-        self.drive()
-        self.assertEqual(self.phase("A"), "stopped")
-        self.assertEqual(self.world["merged"], [])
+    def test_failure_without_a_new_commit_asks_before_merge_and_never_auto_merges(self):
+        for choice, expected, merged in (("--deny", "stopped", []), ("--allow", "merged", [100])):
+            with self.subTest(choice=choice):
+                self.begin_again()
+                self.begin(contract(), {"A/review-1": {"value": self.BLOCK}, "A/impl-2": {"noop": True}})
+                self.drive()
+                self.assertEqual((self.phase("A"), self.world["merged"]), ("question", []))
+                self.assertIn("made no new commit", self.state()["questions"][0]["text"])
+                self.answer("Q1", choice)
+                self.drive()
+                self.assertEqual((self.phase("A"), self.world["merged"]), (expected, merged))
 
     def test_two_repairs_one_new_plan_then_the_chain_stops(self):
-        script = {f"A/{name}": {"value": self.BLOCK} for name in ("review-1", "rereview-1", "rereview-2", "review-2")}
-        self.begin(contract(issue("A"), issue("B", depends_on=["A"]), issue("C")), script)
+        script = {"A/review-1": {"value": self.BLOCK}, "A/review-2": {"value": self.BLOCK}}
+        checks = {"*": PASS, "A@3": FAIL, "A@4": FAIL}
+        self.begin(contract(issue("A"), issue("B", depends_on=["A"]), issue("C")), script, checks=checks)
         self.drive()
         self.assertEqual([self.phase(key) for key in "ABC"], ["stopped", "stopped", "merged"])
         mine = [agent for agent in self.world["agents"] if agent["labels"]["goal-issue"] == "A"]
         self.assertEqual([agent["labels"]["goal-turn"] for agent in mine],
-                         ["plan-1", "impl-1", "review-1", "rereview-1", "rereview-2", "plan-2", "review-2"])
-        self.assertIn("BOOM", mine[5]["prompts"][0])
+                         ["plan-1", "impl-1", "review-1", "plan-2", "review-2"])
+        self.assertIn("FAILED-LOG-TAIL", mine[3]["prompts"][0])
         self.assertEqual(len(mine[1]["prompts"]), 4)
 
     def test_pass_without_evidence_is_not_accepted(self):
@@ -308,7 +306,8 @@ class Review(Base):
                 self.begin_again()
                 self.begin(contract(), {"A/review-1": {"value": {"criteria": criteria}}})
                 self.drive()
-                self.assertEqual(len(self.agents("rereview")), 1)
+                self.assertEqual(len(self.agents("review")), 1)
+                self.assertEqual(self.phase("A"), "merged")
                 self.assertIn("AC-2 is unverified", self.agents("impl")[0]["prompts"][1])
 
     def begin_again(self):
@@ -326,7 +325,7 @@ class Review(Base):
         self.begin(contract(), {"A/review-1": {"value": self.BLOCK}}, checks={"*": RUNNING})
         self.drive(until=lambda: self.phase("A") == "ci")
         self.assertIn("BOOM", self.agents("impl")[0]["prompts"][1])
-        self.assertEqual((len(self.agents("rereview")), self.pull()["merged"]), (1, []))
+        self.assertEqual((len(self.agents("review")), self.pull()["merged"]), (1, []))
         self.change(checks={"*": PASS})
         self.drive()
         self.assertEqual(self.phase("A"), "merged")
@@ -353,15 +352,14 @@ class Review(Base):
 
 
 class Gates(Base):
-    def test_ci_failure_is_repaired_with_its_log_and_the_repair_is_reviewed(self):
+    def test_ci_failure_is_repaired_with_its_log_and_merges_without_rereview(self):
         self.begin(contract(), checks={"*": PASS, "A@3": FAIL})
         self.drive()
         self.assertEqual(self.phase("A"), "merged")
         self.assertIn("FAILED-LOG-TAIL", self.agents("impl")[0]["prompts"][1])
-        again, = self.agents("rereview")
-        self.assertIn("- none beyond the claims", again["prompts"][0])
+        self.assertEqual(len(self.agents("review")), 1)
         item = self.state()["issues"]["A"]
-        self.assertEqual(item["passed_sha"], self.world["prs"][0]["head"])
+        self.assertEqual(item["sha"], self.world["prs"][0]["head"])
 
     def test_missing_or_pending_required_check_waits(self):
         for checks in ([], RUNNING, [{"name": "lint", "status": "COMPLETED", "conclusion": "SUCCESS"}],
@@ -497,6 +495,13 @@ class BaseBranch(Base):
         self.assertEqual(self.phase("A"), "merged")
         self.assertIn("same content", self.call("report", "demo-goal")["issues"]["A"]["base_ci"])
 
+    def test_base_checks_repeat_pr_works_after_a_repaired_commit(self):
+        self.begin(contract(), {"A/review-1": {"value": Review.BLOCK}},
+                   base_checks=[["ci", None]], suite_status="in_progress")
+        self.drive()
+        self.assertEqual(self.phase("A"), "merged")
+        self.assertIn("same content", self.call("report", "demo-goal")["issues"]["A"]["base_ci"])
+
     def test_base_checks_that_may_add_something_are_awaited(self):
         skipped = [{"name": "deploy", "status": "COMPLETED", "conclusion": "SKIPPED"}]
         cases = {"workflow": {"flows": {"push": [1, 2], "pull_request": [1]}},
@@ -583,7 +588,10 @@ class DiffRisks(Base):
         self.assertIn("- RISK-GUARD\n", prompt)
         self.assertIn("- RISK-SCOPE\n", prompt)
         self.assertIn("RISK-GUARD is unverified", self.agents("impl")[0]["prompts"][1])
-        self.assertEqual(len(self.agents("rereview")), 1)
+        self.assertEqual((self.phase("A"), self.world["merged"]), ("question", []))
+        self.assertIn("RISK-GUARD", self.state()["questions"][0]["text"])
+        self.answer("Q1", "--allow")
+        self.drive()
         self.assertEqual(self.phase("A"), "merged")
 
     def test_lost_tests_are_flagged_without_any_report(self):
@@ -606,17 +614,24 @@ class DiffRisks(Base):
         self.drive()
         self.assertNotIn("- RISK-", self.agents("review")[0]["prompts"][0])
 
-    def test_passed_check_returns_only_when_a_repair_touches_its_paths(self):
+    def test_passed_check_asks_before_merge_only_when_a_repair_touches_its_paths(self):
         fail = {"value": {"verdict": "FAIL", "blocking": [{"path": "a.txt", "line": 1, "scenario": "bad"}]}}
-        for repaired, again in (("a.txt", False), ("auth.py", True)):
+        for repaired, asked in (("a.txt", False), ("auth.py", True)):
             with self.subTest(repaired=repaired):
                 self.doCleanups()
                 self.setUp()
                 self.begin(contract(issue("A", touches=["a.txt", "auth.py"])),
                            {"A/impl-1": {"file": "auth.py"}, "A/review-1": fail, "A/impl-2": {"file": repaired}})
                 self.drive()
-                self.assertEqual("- RISK-GUARD\n" in self.agents("rereview")[0]["prompts"][0], again)
-                self.assertEqual(self.phase("A"), "merged")
+                self.assertEqual(len(self.agents("review")), 1)
+                self.assertEqual(self.phase("A"), "question" if asked else "merged")
+                if asked:
+                    self.assertEqual(self.world["merged"], [])
+                    self.assertIn("RISK-GUARD", self.state()["questions"][0]["text"])
+                    self.assertEqual(self.state()["questions"][0]["category"], "security")
+                    self.answer("Q1", "--allow")
+                    self.drive()
+                    self.assertEqual(self.phase("A"), "merged")
 
     def test_failed_check_is_dropped_when_the_repair_removes_its_cause(self):
         fail = {"value": {"verdict": "FAIL", "criteria": [
@@ -627,7 +642,48 @@ class DiffRisks(Base):
         self.drive()
         self.assertEqual(self.phase("A"), "merged")
         self.assertNotIn("RISK-SCOPE", self.state()["issues"]["A"]["criteria"])
-        self.assertEqual(len(self.agents("rereview")), 1)
+        self.assertEqual(len(self.agents("review")), 1)
+
+    def test_repair_that_weakens_tests_asks_before_merge(self):
+        cases = (
+            ("after_review_delete", {"A/review-1": {"value": Review.BLOCK}}, {"*": PASS}, {"delete": "tests/test_a.py"}),
+            ("after_ci_skip", {}, {"*": PASS, "A@3": FAIL}, {"file": "tests/test_a.py", "content": "@unittest.skip('x')\n"}),
+        )
+        for name, script, checks, repair_act in cases:
+            with self.subTest(name=name):
+                self.doCleanups()
+                self.setUp()
+                self.seed("tests/test_a.py", "def test_a(): assert 1\n")
+                self.begin(contract(issue("A", touches=["a.txt", "tests/**"])),
+                           {**script, "A/impl-2": repair_act}, checks=checks)
+                self.drive()
+                self.assertEqual((self.phase("A"), self.world["merged"]), ("question", []))
+                self.assertIn("RISK-TESTS", self.state()["questions"][0]["text"])
+                self.answer("Q1", "--deny")
+                self.drive()
+                self.assertEqual((self.phase("A"), self.world["merged"]), ("stopped", []))
+
+    def test_repair_that_deletes_branch_added_test_asks_before_merge(self):
+        self.begin(contract(issue("A", touches=["a.txt", "tests/**"])),
+                   {"A/impl-1": {"file": "tests/test_new.py", "content": "def test_new(): assert 1\n"},
+                    "A/review-1": {"value": Review.BLOCK},
+                    "A/impl-2": {"delete": "tests/test_new.py", "file": "a.txt", "content": "fixed\n"}})
+        self.drive()
+        self.assertEqual((self.phase("A"), self.world["merged"]), ("question", []))
+        self.assertIn("RISK-TESTS", self.state()["questions"][0]["text"])
+
+    def test_repair_adding_regression_test_to_passed_risk_tests_auto_merges(self):
+        self.seed("tests/test_a.py", "def test_old(): assert 1\n")
+        fail = {"value": {"verdict": "FAIL", "blocking": [{"path": "a.txt", "line": 1, "scenario": "bad"}],
+                          "criteria": [{"id": "AC-1", "status": "pass"}, {"id": "AC-2", "status": "fail"},
+                                       {"id": "RISK-TESTS", "status": "pass"}]}}
+        self.begin(contract(issue("A", touches=["a.txt", "tests/**"])),
+                   {"A/impl-1": {"file": "tests/test_a.py", "overwrite": True, "content": "def test_new(): assert 1\n"},
+                    "A/review-1": fail,
+                    "A/impl-2": {"file": "tests/test_a.py", "content": "def test_reg(): assert 2\n"}})
+        self.drive()
+        self.assertEqual(self.phase("A"), "merged")
+        self.assertEqual(self.state()["questions"], [])
 
     def test_path_rules(self):
         for pattern, path, expected in (("src/", "src/a.py", True), ("src/*.py", "src/a.js", False),
@@ -641,8 +697,8 @@ class DiffRisks(Base):
 
 
 class Critique(Base):
-    def draft(self, **extra):
-        return self.call("draft", stdin=json.dumps({**contract(), **extra}))
+    def draft(self, *issues, **extra):
+        return self.call("draft", stdin=json.dumps({**contract(*(issues or (issue("A"), issue("B")))), **extra}))
 
     def critique(self, *args):
         for _ in range(5):
@@ -650,6 +706,13 @@ class Critique(Base):
             if result["critique"] == "done":
                 return result
         self.fail("still running")
+
+    def test_single_issue_can_be_approved_without_critique(self):
+        draft = self.call("draft", stdin=json.dumps(contract()))
+        self.assertEqual(draft["critique"], "optional")
+        self.call("approve", "demo-goal", "--digest", draft["digest"])
+        self.drive()
+        self.assertEqual((self.phase("A"), self.agents("critique")), ("merged", []))
 
     def test_approval_needs_a_critique_by_another_session(self):
         question = {"question": "Keep old rows?", "why": "lost", "options": ["yes"], "recommendation": "yes"}
@@ -667,7 +730,7 @@ class Critique(Base):
         self.assertEqual(self.draft(title="Fixed")["critique"], "done on an earlier draft")
         self.call("approve", "demo-goal", "--digest", self.draft(title="Fixed")["digest"])
         self.drive()
-        self.assertEqual(self.phase("A"), "merged")
+        self.assertEqual([self.phase("A"), self.phase("B")], ["merged", "merged"])
 
     def test_waiting_again_continues_the_same_session(self):
         self.change(hold=True)
@@ -823,12 +886,75 @@ class Decisions(Base):
         self.drive()
         self.assertEqual(self.phase("A"), "merged")
 
+    def test_plan_asks_user_for_product_behavior_and_rollout_decisions(self):
+        for category in ("product_behavior", "rollout"):
+            with self.subTest(category=category):
+                self.doCleanups()
+                self.setUp()
+                decision = {"category": category, "question": "Reset invalid filter?",
+                            "reason": "changes what users see after reload",
+                            "options": ["reset silently", "show toast and reset"],
+                            "recommendation": "show toast and reset"}
+                self.begin(contract(), {"A/plan-1": {"value": {"decisions": [decision]}}})
+                self.drive()
+                self.assertEqual((self.phase("A"), self.agents("impl")), ("question", []))
+                status = self.call("status", "demo-goal")["questions"][0]
+                self.assertEqual(status["category"], category)
+                self.assertIn("Why: changes what users see after reload", status["text"])
+                self.assertEqual(status["options"], ["reset silently", "show toast and reset"])
+                self.assertEqual(status["recommendation"], "show toast and reset")
+                self.answer("Q1", "--text", "show toast and reset")
+                self.drive()
+                self.assertEqual(self.phase("A"), "merged")
+                for agent in self.world["agents"]:
+                    if agent["labels"]["goal-turn"] != "plan-1":
+                        self.assertIn("show toast and reset", agent["prompts"][0])
+
+    def test_plan_critical_decision_without_options_or_recommendation_is_nudged(self):
+        base = {"summary": "", "files": [], "steps": [], "verify": [], "contradictions": []}
+        bare = {"category": "product_behavior", "question": "Reset?", "options": ["only one"], "recommendation": "x"}
+        no_rec = {"category": "product_behavior", "question": "Reset?", "options": ["a", "b"], "recommendation": ""}
+        self.assertIn("two concrete options", g.reply_problem("plan", {**base, "decisions": [bare]}))
+        self.assertIn("recommendation", g.reply_problem("plan", {**base, "decisions": [no_rec]}))
+        valid = {"category": "product_behavior", "question": "Reset?", "options": ["a", "b"], "recommendation": "a"}
+        self.begin(contract(), {"A/plan-1/0": {"value": {"decisions": [bare]}},
+                                "A/plan-1/1": {"value": {"decisions": [valid]}}})
+        self.drive()
+        self.assertEqual(self.phase("A"), "question")
+        self.assertIn("two concrete options", self.agents("plan-1")[0]["prompts"][1])
+        self.assertEqual(self.state()["questions"][0]["options"], ["a", "b"])
+
+    def test_multiple_plan_decisions_keep_their_own_options_and_wait_for_all_answers(self):
+        d1 = {"category": "product_behavior", "question": "Empty query?", "reason": "UX differs",
+              "options": ["all items", "empty list"], "recommendation": "all items"}
+        d2 = {"category": "rollout", "question": "Behind feature flag?", "reason": "staged release",
+              "options": ["flag on", "direct"], "recommendation": "flag on"}
+        normal = {"category": "normal", "question": "Helper name?", "choice": "parse"}
+        self.begin(contract(), {"A/plan-1": {"value": {"decisions": [d1, d2, normal]}}})
+        self.drive()
+        self.assertEqual((self.phase("A"), self.agents("impl")), ("question", []))
+        qs = self.call("status", "demo-goal")["questions"]
+        self.assertEqual([q["id"] for q in qs], ["Q1", "Q2"])
+        self.assertEqual(qs[0]["options"], ["all items", "empty list"])
+        self.assertEqual(qs[1]["options"], ["flag on", "direct"])
+        self.answer("Q1", "--text", "all items")
+        self.drive()
+        self.assertEqual((self.phase("A"), self.agents("impl")), ("question", []))
+        self.answer("Q2", "--text", "flag on")
+        self.drive()
+        self.assertEqual(self.phase("A"), "merged")
+        self.assertEqual(self.call("report", "demo-goal")["issues"]["A"]["auto_decisions"], [])
+        for agent in self.world["agents"]:
+            if agent["labels"]["goal-turn"] != "plan-1":
+                self.assertIn("all items", agent["prompts"][0])
+                self.assertIn("flag on", agent["prompts"][0])
+
 
 class Environment(Base):
     """A check that cannot run here is a question for the lead, never a defect in the code."""
     NO_DB = {"id": "AC-2", "status": "environment", "evidence": "no PostgreSQL on port 5432"}
 
-    def test_review_without_its_environment_asks_and_then_runs_only_what_is_left(self):
+    def test_review_without_its_environment_asks_and_retries_review(self):
         for verdict in ("PASS", "FAIL"):
             with self.subTest(verdict=verdict):
                 self.doCleanups()
@@ -843,15 +969,14 @@ class Environment(Base):
                 self.drive()
                 self.assertEqual(self.phase("A"), "merged")
                 self.assertEqual(len(self.agents("impl")[0]["prompts"]), 1)
-                (again,) = self.agents("rereview")
-                self.assertIn("- AC-2\n", again["prompts"][0])
-                self.assertNotIn("- AC-1\n", again["prompts"][0])
+                self.assertEqual(len(self.agents("review")), 2)
+                self.assertIn("- AC-2\n", self.agents("review")[1]["prompts"][0])
                 entry = self.call("report", "demo-goal")["issues"]["A"]
                 self.assertEqual((entry["failed_reviews"], entry["blocked"]), (0, 1))
 
     def test_missing_environment_never_merges(self):
         value = {"value": {"criteria": [{"id": "AC-1", "status": "pass"}, self.NO_DB]}}
-        self.begin(contract(), {"A/review-1": value, "A/rereview-1": {"value": {"criteria": [self.NO_DB]}}})
+        self.begin(contract(), {"A/review-1": value, "A/review-2": value})
         self.drive()
         self.answer("Q1", "--allow")
         self.drive()
@@ -877,7 +1002,8 @@ class Environment(Base):
         findings = repair.split("## Findings", 1)[1].split("## Acceptance", 1)[0]
         self.assertIn("AC-1 is fail", findings)
         self.assertNotIn("AC-2", findings)
-        self.assertIn("- AC-2\n", self.agents("rereview")[0]["prompts"][0])
+        self.assertEqual(len(self.agents("review")), 2)
+        self.assertIn("- AC-2\n", self.agents("review")[1]["prompts"][0])
         self.assertEqual(self.phase("A"), "merged")
 
     def test_worker_without_its_environment_asks_at_once_and_keeps_its_commits(self):
@@ -1079,9 +1205,9 @@ class BaseChanges(Base):
         self.push_main("other.txt", "x\n")
         self.drive()
         self.assertEqual(self.phase("A"), "merged")
-        self.assertEqual(self.agents("rereview"), [])
+        self.assertEqual(len(self.agents("review")), 1)
 
-    def test_conflicting_base_change_goes_back_to_the_worker_and_is_reviewed_again(self):
+    def test_conflicting_base_change_goes_back_to_the_worker_and_merges_after_ci(self):
         self.begin(contract(), {"A/impl-2": {"noop": True}})
         self.drive(until=lambda: self.phase("A") == "merge")
         self.push_main("a.txt", "main wins\n")
@@ -1098,17 +1224,36 @@ class BaseChanges(Base):
             self.drive()
         self.assertEqual(self.phase("A"), "merged")
         self.assertEqual(self.state()["issues"]["A"]["repairs"], 0)
-        prompt = self.agents("rereview")[0]["prompts"][0]
-        self.assertIn("- AC-1", prompt)
+        self.assertEqual(len(self.agents("review")), 1)
 
-    def test_clean_merge_of_the_same_file_is_verified_again(self):
+    def test_conflicting_base_change_on_guarded_path_asks_before_merge(self):
+        self.begin(contract(issue("A", touches=["auth.py"])),
+                   {"A/impl-1": {"file": "auth.py"}, "A/impl-2": {"noop": True}}, files={"A": ["auth.py"]})
+        self.drive(until=lambda: self.phase("A") == "merge")
+        self.push_main("auth.py", "main wins\n")
+        original = g.Runner.repair
+
+        def resolve(runner, key, item, findings, counted=True):
+            subprocess.run(["git", "merge", "-q", "-X", "ours", "--no-edit", "origin/main"], cwd=item["worktree"],
+                           check=True, capture_output=True)
+            item["sha"] = runner.head(item)
+            original(runner, key, item, findings, counted)
+        with mock.patch.object(g.Runner, "repair", resolve):
+            self.drive()
+        self.assertEqual((self.phase("A"), self.world["merged"]), ("question", []))
+        self.assertIn("RISK-GUARD", self.state()["questions"][0]["text"])
+        self.answer("Q1", "--allow")
+        self.drive()
+        self.assertEqual(self.phase("A"), "merged")
+
+    def test_clean_merge_of_the_same_file_merges_after_ci_without_rereview(self):
         self.push_main("a.txt", "".join(f"{line}\n" for line in range(30)))
         self.begin(contract())
         self.drive(until=lambda: self.phase("A") == "merge")
         self.push_main("a.txt", "top\n" + "".join(f"{line}\n" for line in range(1, 30)))
         self.drive()
         self.assertEqual(self.phase("A"), "merged")
-        self.assertEqual(len(self.agents("rereview")), 1)
+        self.assertEqual(len(self.agents("review")), 1)
         self.assertTrue(self.git("show", "main:a.txt", cwd=self.remote).startswith("top\n"))
 
 
@@ -1280,7 +1425,7 @@ class Profiles(Base):
         path = Path(os.environ["PASEO_HOME"]) / "config.json"
         g.write_json(path, {"daemon": {"agentProfiles": entries}})
 
-    def test_optional_profile_fields_and_rereviewer_fallback(self):
+    def test_optional_profile_fields(self):
         self.set_paseo_profiles([
             {"name": "planner", "provider": "claude", "model": "opus", "modeId": "plan", "thinkingOptionId": None},
             {"name": "worker", "provider": "codex", "model": "gpt", "modeId": "", "thinkingOptionId": ""},
@@ -1288,7 +1433,7 @@ class Profiles(Base):
         ])
         info = self.call("profiles")
         self.assertEqual(info["warnings"], [])
-        self.assertEqual(info["profiles"]["re-reviewer"], info["profiles"]["reviewer"])
+        self.assertEqual(sorted(info["profiles"]), ["planner", "reviewer", "worker"])
         self.assertIsNone(info["profiles"]["worker"]["thinkingOptionId"])
         self.begin(contract(), {"A/review-1": {"value": Review.BLOCK}})
         self.drive()
@@ -1296,8 +1441,8 @@ class Profiles(Base):
         worker, = self.agents("impl")
         self.assertNotIn("--thinking", worker["args"])
         self.assertNotIn("--mode", worker["args"])
-        again, = self.agents("rereview")
-        self.assertEqual((again["provider"], again["model"], again["mode"], again["thinking"]),
+        reviewer, = self.agents("review")
+        self.assertEqual((reviewer["provider"], reviewer["model"], reviewer["mode"], reviewer["thinking"]),
                          ("claude", "opus", "auto", None))
 
     def test_same_model_for_all_roles_via_custom_profile_before_draft(self):
@@ -1309,7 +1454,7 @@ class Profiles(Base):
         self.assertIn("claude-only", inspect["available"])
         self.assertTrue(any("missing default" in item for item in inspect["warnings"]))
         self.assertIn("planner", self.call("draft", stdin=json.dumps(contract()), ok=False))
-        saved = self.call("profiles", "demo-goal", "--role", "all=claude-only", "--set", "re-reviewer.effort=medium")
+        saved = self.call("profiles", "demo-goal", "--role", "all=claude-only", "--set", "reviewer.effort=medium")
         self.assertEqual(saved["applied"], "saved")
         draft = self.call("draft", stdin=json.dumps(contract()))
         for _ in range(5):
@@ -1321,13 +1466,13 @@ class Profiles(Base):
         self.assertEqual(self.phase("A"), "merged")
         self.assertTrue(all(agent["model"] == "opus-5" for agent in self.pull()["agents"]))
         self.assertEqual(self.agents("critique")[0]["model"], "opus-5")
-        self.assertEqual(self.agents("rereview")[0]["thinking"], "medium")
+        self.assertEqual(self.agents("review")[0]["thinking"], "medium")
         review_prompt = self.agents("review")[0]["prompts"][0]
         self.assertNotIn("PLAN-SECRET", review_prompt)
         self.assertNotIn("IMPL-SECRET", review_prompt)
         report = self.call("report", "demo-goal")
         self.assertEqual(report["profiles"]["worker"], "claude/opus-5 (high, auto)")
-        self.assertEqual(report["profiles"]["re-reviewer"], "claude/opus-5 (medium, auto)")
+        self.assertEqual(report["profiles"]["reviewer"], "claude/opus-5 (medium, auto)")
 
     def test_readonly_mode_warnings_and_field_validation(self):
         self.call("profiles", "demo-goal", "--set", "planner.mode=plan", "--set", "worker.mode=plan",
@@ -1411,8 +1556,7 @@ class Profiles(Base):
         self.set_paseo_profiles([
             {"name": "planner", "provider": "p", "model": "model-planner", "modeId": "auto", "thinkingOptionId": "high"},
             {"name": "worker", "provider": "p", "model": "model-worker-v2", "modeId": "auto", "thinkingOptionId": "xhigh"},
-            {"name": "reviewer", "provider": "p", "model": "model-reviewer", "modeId": "auto", "thinkingOptionId": "high"},
-            {"name": "re-reviewer", "provider": "p", "model": "model-rereview-v2", "modeId": "auto", "thinkingOptionId": "low"},
+            {"name": "reviewer", "provider": "p", "model": "model-reviewer-v2", "modeId": "auto", "thinkingOptionId": "low"},
         ])
         # Simulate send failure on old worker -> backoff -> reload clears backoff and starts fresh worker.
         self.change(fail=["paseo send"])
@@ -1426,8 +1570,8 @@ class Profiles(Base):
         self.assertEqual(self.phase("A"), "merged")
         workers = self.agents("impl")
         self.assertEqual((workers[-1]["model"], workers[-1]["thinking"]), ("model-worker-v2", "xhigh"))
-        again, = self.agents("rereview")
-        self.assertEqual((again["model"], again["thinking"]), ("model-rereview-v2", "low"))
+        self.assertEqual(len(self.agents("review")), 1)
+        self.assertEqual(self.call("report", "demo-goal")["profiles"]["reviewer"], "p/model-reviewer-v2 (low, auto)")
         # Stopped goal queues without resuming.
         self.call("stop", "demo-goal")
         stopped = self.call("profiles", "demo-goal", "--set", "all.effort=medium")

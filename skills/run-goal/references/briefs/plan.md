@@ -33,8 +33,13 @@ Choose the smallest change that meets every criterion. The implementer works in 
 
 - CI checks that gate the merge: {{ci}}. In `verify`, name the targeted tests and the fast lint and type checks. Leave the full test suite to CI; include it only when this says `none`.
 - When the change adds a fixed delay, such as pacing or a retry wait, plan a way to shorten it in tests and checks.
-- Decide ordinary technical questions yourself and record them with category `normal` and a `choice`.
-- Record a question for the user only for `data_loss`, `security`, `privacy_legal`, `cost`, `compatibility` or `contract_change`, with `options` and a `recommendation`.
+- Decide ordinary technical questions yourself (internal naming, structure, implementation details that do not change the user-visible outcome) and record them with category `normal` and a `choice`.
+- Do not guess open user-facing decisions. Before finalizing the plan, check what the contract and the code leave open for `product_behavior`, `data_loss`, `security`, `privacy_legal`, `cost`, `compatibility`, `rollout` or `contract_change` (including an ambiguous criterion that admits different user-visible behaviors). Record each one as its own entry in `decisions` with:
+  - `question`: the concrete decision the user must make
+  - `reason`: what changes in the outcome or why the contract and code leave it open
+  - `options`: at least two concrete options, each naming its effect
+  - `recommendation`: your recommended option and why
+  When any such decision is present, the runner pauses and asks the user before implementation starts, then re-runs planning with their answers.
 - List in `contradictions` any criterion or decision that the code proves wrong or impossible. Give the evidence. Do not reinterpret it.
 
 Reply with exactly one JSON object and nothing else:

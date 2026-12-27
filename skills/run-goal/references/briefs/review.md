@@ -31,7 +31,7 @@ The runner found these in the diff. Report each one in `criteria` with its id, l
    CI checks that gate the merge: {{ci}}. They run on `{{sha}}` now, and the runner does not merge unless they pass. Do not run the full test suite or a full build that they run. For a criterion, or a part of one, that asks only for that, confirm in the CI configuration that the check runs it and give status `pass` with evidence `CI: <check> runs <command>`. If this says `none`, run the test suite once.
 3. Look for defects this change adds: wrong results, lost data, security or privacy exposure, broken callers, races, missing error handling. For a behavior claim, run the same input at `{{merge_base}}` and at `{{sha}}`; a problem that already exists at the base is non-blocking.
 4. `blocking` is only for a reproducible defect, a missed criterion or a broken decision. Style, taste and optional improvements are `nonblocking`.
-5. Record a decision only when the change makes a `data_loss`, `security`, `privacy_legal`, `cost`, `compatibility` or `contract_change` choice that the decisions above do not cover.
+5. Record a decision only when the change makes a `product_behavior`, `data_loss`, `security`, `privacy_legal`, `cost`, `compatibility`, `rollout` or `contract_change` choice that the decisions above do not cover.
 
 `PASS` requires every criterion and runner check `pass` and no blocking item. Reply with exactly one JSON object and nothing else:
 
