@@ -109,6 +109,12 @@ def clip(text, limit):
     return text if len(text) <= limit else text[:limit - 1] + "…"
 
 
+def same_sha(reported, expected):
+    return (isinstance(reported, str) and isinstance(expected, str)
+            and bool(re.fullmatch(r"[0-9a-f]{7,40}", reported.lower()))
+            and expected.lower().startswith(reported.lower()))
+
+
 def run(args, cwd=None, stdin=None, env=None, check=True):
     result = subprocess.run([str(item) for item in args], cwd=cwd, input=stdin, text=True,
                             capture_output=True, env=env)
@@ -958,7 +964,7 @@ class Runner:
             merged=bullets(f"PR #{item['pr']}: {self.specs[key]['title']}" for key, item in merged.items())), path)
         if reply is None:
             return
-        need(reply["sha"] == check["sha"], f"the goal check covered {reply['sha']}, not {check['sha']}")
+        need(same_sha(reply["sha"], check["sha"]), f"the goal check covered {reply['sha']}, not {check['sha']}")
         got = {entry.get("id"): entry["status"] for entry in reply["criteria"]}
         check["criteria"] = {entry["id"]: got.get(entry["id"], "unverified") for entry in self.contract["acceptance"]}
         check["findings"] = [f"{entry.get('path', '')}:{entry.get('line', '')} {entry['scenario']}"
@@ -1252,7 +1258,7 @@ class Runner:
         wrong = None
         if Path(reply["cwd"]).resolve() != Path(item["worktree"]).resolve():
             wrong = f"worked in {reply['cwd']}"
-        elif reply["start_sha"] != item["sha"]:
+        elif not same_sha(reply["start_sha"], item["sha"]):
             wrong = f"started at {reply['start_sha']}, assigned {item['sha']}"
         elif self.git(item, "rev-parse", "--abbrev-ref", "HEAD") != item["branch"]:
             wrong = "left the assigned branch"
@@ -1273,7 +1279,7 @@ class Runner:
             else:
                 self.ask(key, "decision", question["question"], "implement", "normal", question.get("options", []))
             return
-        need(reply["head_sha"] == head, f"reported {reply['head_sha']}, worktree is at {head}")
+        need(same_sha(reply["head_sha"], head), f"reported {reply['head_sha']}, worktree is at {head}")
         need(not self.git(item, "status", "--porcelain"), "implementation left uncommitted changes")
         # Commits from before a pause count, so compare with the base and not with the start of this turn.
         need(head != self.merge_base(item) or item["pr"], "implementation made no commit")
@@ -1411,7 +1417,7 @@ class Runner:
         reply = self.turn(key, "review", render_brief("review", **values), path)
         if reply is None:
             return
-        if reply["sha"] != item["sha"]:
+        if not same_sha(reply["sha"], item["sha"]):
             raise GoalError(f"review covered {reply['sha']}, PR head is {item['sha']}")
         view = self.pr_view(item)  # before the reply is consumed, so that a network error repeats nothing
         wanted = {entry["id"] for entry in issue["acceptance"]} | set(risks)

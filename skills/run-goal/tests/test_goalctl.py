@@ -1076,6 +1076,22 @@ class Workers(Base):
             self.assertTrue(self.tick())
         self.assertEqual(len(self.pull()["agents"]), 1)
 
+    def test_short_sha_replies_are_accepted_and_invalid_prefixes_rejected(self):
+        full = "abcdef0123456789abcdef0123456789abcdef01"
+        for value, expected in ((full, True), (full.upper(), True), (full[:7], True), (full[:12], True),
+                                (full[:6], False), ("0" * 7, False), ("not-hex!", False), ("", False), (None, False)):
+            self.assertEqual(g.same_sha(value, full), expected, value)
+        self.begin(contract(issue("A"), issue("B", depends_on=["A"])),
+                   {"A/impl-1": {"short_sha": 7}, "A/review-1": {"short_sha": 12}, "goal/goal-1": {"short_sha": 8}})
+        self.drive()
+        self.assertEqual(([self.phase("A"), self.phase("B")], self.state()["check"]["result"]),
+                         (["merged", "merged"], "pass"))
+        self.doCleanups()
+        self.setUp()
+        self.begin(contract(), {"A/review-1": {"short_sha": 6}})
+        self.drive()
+        self.assertEqual((self.phase("A"), self.world["merged"]), ("question", []))
+
     def test_pending_permission_is_reported_once(self):
         self.begin(contract(), hold=True, permissions=[{"id": "p"}])
         for _ in range(8):
