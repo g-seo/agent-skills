@@ -83,7 +83,7 @@ $run-goal resume <goal-id>
 | --- | --- | --- | --- | --- |
 | `lead` | 대화, 계약, 보고, 배포 (선택) | Gemini 4 Neon | xhigh | auto |
 | `planner` | 다중 이슈 계약 검토, 이슈별 계획 | Opus 5.5 | high | plan |
-| `worker` | 구현, 수리 | GPT-6.2 Sol | medium | auto-review |
+| `worker` | 구현, 수리 | GPT-6.2 Sol | medium | full-access |
 | `reviewer` | 리뷰, 최종 목표 확인 | Opus 5.5 | high | auto |
 
 [계약 형식과 실행기 동작](skills/run-goal/references/contract.md)

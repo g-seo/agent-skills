@@ -52,14 +52,18 @@ def reply(world, agent, prompt):
                     git("add", name, cwd=cwd)
             if not act.get("dirty"):
                 git("commit", "-qm", f"{key} {count}", cwd=cwd)
-        value = {"status": "done", "cwd": cwd, "start_sha": head, "head_sha": git("rev-parse", "HEAD", cwd=cwd),
+        end = git("rev-parse", "HEAD", cwd=cwd)
+        span = act.get("short_sha")
+        value = {"status": "done", "cwd": cwd, "start_sha": head[:span] if span else head,
+                 "head_sha": end[:span] if span else end,
                  "summary": "IMPL-SECRET", "tests": ["true: ok"], "real_check": "ran it", "decisions": [],
                  "question": None}
     else:
         brief = next(text for text in reversed(agent["prompts"]) if "## Acceptance criteria" in text)
         section = brief.split("## Acceptance criteria", 1)[1].split("## Decisions", 1)[0]
         ids = re.findall(r"^- ((?:AC|RISK|GOAL)-\w+)$", section, re.MULTILINE)
-        value = {"sha": head, "verdict": "PASS",
+        span = act.get("short_sha")
+        value = {"sha": head[:span] if span else head, "verdict": "PASS",
                  "criteria": [{"id": ident, "status": "pass", "evidence": "ran"} for ident in ids],
                  "blocking": [], "nonblocking": [], "decisions": []}
     value.update(act.get("value", {}))

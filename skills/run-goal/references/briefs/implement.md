@@ -37,7 +37,7 @@ You are the only writer in this worktree. Do not push, open or edit PRs or issue
 
 Decide ordinary details yourself and record them with category `normal` and a `choice`. Report `blocked` with a `question` when the plan cannot work or a decision is `product_behavior`, `data_loss`, `security`, `privacy_legal`, `cost`, `compatibility`, `rollout` or `contract_change`. Use category `environment` only when you cannot finish the work itself without such a service, port or access; name what is missing and the error. Before you report `blocked`, commit or revert your edits.
 
-`start_sha` is the HEAD you were assigned. `head_sha` is the final HEAD. Reply with exactly one JSON object and nothing else:
+`start_sha` is the full 40-character HEAD SHA you were assigned. `head_sha` is the full 40-character final HEAD SHA from `git rev-parse HEAD`. Reply with exactly one JSON object and nothing else:
 
 {"status": "done", "cwd": "", "start_sha": "", "head_sha": "", "summary": "what changed and why, in English", "tests": ["command: result"], "real_check": "", "decisions": [{"category": "normal", "question": "", "choice": "", "options": [], "recommendation": ""}], "question": null}
 
